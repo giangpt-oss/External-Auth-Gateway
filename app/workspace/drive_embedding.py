@@ -53,7 +53,53 @@ class DriveEmbedder:
             raise DriveEmbeddingError("Drive embedding request failed") from None
         return vectors
 
+    def _is_gemini_model(self) -> bool:
+        lowered = (self.model or "").strip().lower()
+        return lowered.startswith((
+            "gemini-",
+            "models/gemini-",
+            "text-embedding-004",
+            "models/text-embedding-004",
+        ))
+
     async def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        if self._is_gemini_model():
+            return await self._embed_batch_gemini(batch)
+        return await self._embed_batch_openai(batch)
+
+    async def _embed_batch_gemini(self, batch: list[str]) -> list[list[float]]:
+        model_id = self.model.strip()
+        if model_id.startswith("models/"):
+            model_id = model_id[len("models/"):]
+        response = await self._client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:batchEmbedContents",
+            headers={"x-goog-api-key": self._api_key},
+            json={
+                "requests": [
+                    {
+                        "model": f"models/{model_id}",
+                        "content": {"parts": [{"text": text}]},
+                        "outputDimensionality": EMBEDDING_DIMENSIONS,
+                    }
+                    for text in batch
+                ]
+            },
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        embeddings = response.json()["embeddings"]
+        if not isinstance(embeddings, list) or len(embeddings) != len(batch):
+            raise ValueError("Incomplete Gemini Drive embedding result")
+        vectors: list[list[float]] = []
+        for item in embeddings:
+            vector = item["values"]
+            if not isinstance(vector, list):
+                raise ValueError("Invalid Gemini Drive embedding result")
+            validate_embedding(vector)
+            vectors.append(vector)
+        return vectors
+
+    async def _embed_batch_openai(self, batch: list[str]) -> list[list[float]]:
         response = await self._client.post(
             "https://api.openai.com/v1/embeddings",
             headers={"Authorization": f"Bearer {self._api_key}"},
