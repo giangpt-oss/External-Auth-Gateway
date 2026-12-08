@@ -255,7 +255,11 @@ def _read_order_for_token(ctx, order_id: int, company_id: int) -> dict[str, Any]
     chosen_company, _ = svc._companies(company_id)
     schema = svc._schema("sale.order")
     fields = [
-        f for f in ("id", "name", "state", "write_date", "company_id", "currency_id", "amount_total", "order_line")
+        f for f in (
+            "id", "name", "state", "write_date", "company_id", "currency_id",
+            "amount_total", "order_line", "partner_id", "pricelist_id",
+            "validity_date", "payment_term_id",
+        )
         if f in schema or f == "id"
     ]
     rows = svc._rpc(
@@ -320,6 +324,9 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
         return {"status": "locked", "message": f"Báo giá {order['name']} không còn ở trạng thái nháp nên không thể chỉnh sửa qua PDF."}
     optional_items = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).optional_current(
         order['id'], row.company_id)
+    def _m2o_name(val: Any) -> str:
+        return str(val[1]) if isinstance(val, (list, tuple)) and len(val) > 1 and val[1] else ""
+
     return {
         "status": "OK",
         "order_id": order["id"],
@@ -328,6 +335,12 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
         "company_id": row.company_id,
         "lines": order["lines"],
         "optional_items": optional_items,
+        "core_summary": {
+            "partner": _m2o_name(order.get("partner_id")),
+            "pricelist": _m2o_name(order.get("pricelist_id")),
+            "validity_date": str(order.get("validity_date") or ""),
+            "payment_term": _m2o_name(order.get("payment_term_id")),
+        },
     }
 
 
@@ -399,6 +412,8 @@ def edit_sale_pdf(
     line_id: int | None = None,
     quantity: float | None = None,
     payment_term_id: int | None = None,
+    pricelist_id: int | None = None,
+    validity_date: str | None = None,
     optional_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = request.app.state.settings
@@ -439,6 +454,15 @@ def edit_sale_pdf(
         ptid = _id(payment_term_id, "payment_term_id")
         svc._record("account.payment.term", ptid, company_id, ["id", "display_name"])
         svc._rpc("sale.order", "write", [[order["id"]], {"payment_term_id": ptid}], company_id)
+    elif pricelist_id is not None:
+        plid = _id(pricelist_id, "pricelist_id")
+        svc._record("product.pricelist", plid, company_id, ["id", "display_name"])
+        svc._rpc("sale.order", "write", [[order["id"]], {"pricelist_id": plid}], company_id)
+    elif validity_date is not None:
+        vdate = str(validity_date).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", vdate):
+            raise QuotationValidationError("Ngày hết hạn báo giá phải có định dạng YYYY-MM-DD.")
+        svc._rpc("sale.order", "write", [[order["id"]], {"validity_date": vdate}], company_id)
     elif optional_fields:
         vals = svc._optional_values(optional_fields, company_id)
         if not vals:
@@ -546,7 +570,8 @@ def _can_receive_approval(settings, sf, person, order_id: int, company_id: int, 
 
 def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
                                    requester_user_id, requester_chat_id,
-                                   requester_binding_id, requester_name):
+                                   requester_binding_id, requester_name,
+                                   *, telegram_client=None):
     """Send only the current Studio step, reusing confirmed deliveries on retries."""
     settings = request.app.state.settings
     sf = request.app.state.session_factory
@@ -578,7 +603,7 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
         return delivered_count, uncertain_count, missing_names, failed_names, delivered_names, later_names, uncertain_names
     try:
         filename, pdf_bytes = render_quotation_pdf(ctx, order)
-        client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
+        client = telegram_client or TelegramClient(settings.TELEGRAM_BOT_TOKEN)
         with sf() as db:
             targets = (
                 db.query(User, TelegramConnection)

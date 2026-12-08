@@ -167,7 +167,11 @@ class WorkspaceService:
                 body["raw"] = raw
             else:
                 body.setdefault("message", {})["raw"] = raw
-        spec, params, body = validate_call(service, kind, method, payload.get("parameters"), body)
+        raw_params = payload.get("parameters")
+        if service == "gmail":
+            from app.workspace.gmail_enrichment import normalize_gmail_request
+            raw_params, body = normalize_gmail_request(method, raw_params, body)
+        spec, params, body = validate_call(service, kind, method, raw_params, body)
         media = payload.get("media")
         if media is not None:
             if kind != "write" or not spec.get("mediaUpload"):
@@ -214,10 +218,11 @@ class WorkspaceService:
                 if exc.code == "RECONNECT_REQUIRED" and token is None:
                     token = self._access_token(user_id, account_id, force_refresh=True)
                     continue
+                if exc.provider == "mcp" and exc.code in {"SERVICE_ERROR", "INVALID_REQUEST"} and not params.get("pageToken"):
+                    force_rest = True
+                    continue
                 if exc.code not in {"SERVICE_ERROR", "RATE_LIMIT", "QUOTA_EXCEEDED"}:
                     raise
-                if exc.provider == "mcp" and exc.code == "SERVICE_ERROR" and not params.get("pageToken"):
-                    force_rest = True
                 delay = exc.retry_after if exc.retry_after is not None else 0.5 * 2 ** attempt + random.uniform(0, 0.25)
                 if time.monotonic() + delay >= deadline:
                     raise
@@ -359,7 +364,13 @@ class WorkspaceService:
             account_id = pin.account_id if pin else account_id
             self.authorize(user_id, service, payload["method"], account_id=account_id)
             options = {"force_rest": True} if force_rest else {}
-            return {"status": "OK", "data": self._send(user_id, service, payload["method"], spec, params, body, account_id=account_id, **options)}
+            data = self._send(user_id, service, payload["method"], spec, params, body, account_id=account_id, **options)
+            if service == "gmail":
+                from app.workspace.gmail_enrichment import enrich_gmail_read_result
+                data = enrich_gmail_read_result(
+                    self, user_id, payload["method"], data, account_id=account_id, force_rest=force_rest,
+                )
+            return {"status": "OK", "data": data}
 
     def _snapshot(self, user_id, service, method, params, account_id=None):
         candidate = method.rsplit(".", 1)[0] + ".get"

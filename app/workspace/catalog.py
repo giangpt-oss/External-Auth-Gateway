@@ -82,6 +82,8 @@ def request_schema(service, method):
     props = {key: _schema(value) for key, value in parameters.items()}
     required = [key for key, value in parameters.items() if value.get("required")]
     body = _schema(spec.get("request", {"type": "object", "additionalProperties": False}))
+    if service == "gmail" and method == "users.drafts.send":
+        body = {"type": "object", "properties": {"id": {"type": "string"}, "message": {"$ref": "#/definitions/Message"}}, "additionalProperties": False}
     return {"type": "object", "additionalProperties": False,
             "properties": {"parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": False}, "body": body},
             "required": ["parameters", "body"],

@@ -34,6 +34,8 @@ class PdfEditRequest(TelegramScope):
     line_id: int | None = None
     quantity: float | None = None
     payment_term_id: int | None = None
+    pricelist_id: int | None = None
+    validity_date: str | None = None
     optional_fields: dict[str, Any] | None = None
 
 
@@ -296,6 +298,8 @@ def pdf_edit(user_id: int, body: PdfEditRequest, request: Request):
                 line_id=body.line_id,
                 quantity=body.quantity,
                 payment_term_id=body.payment_term_id,
+                pricelist_id=body.pricelist_id,
+                validity_date=body.validity_date,
                 optional_fields=body.optional_fields,
             )
         except OdooAccessError as exc:

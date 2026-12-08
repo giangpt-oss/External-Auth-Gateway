@@ -4,6 +4,7 @@ import logging
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -367,19 +368,25 @@ class TelegramAIWorker:
             return False
         return bool(self.telegram_client.edit_message_text(*target, text, **kwargs))
 
-    def _start_progress(self, update_db_id: int, claim_token: str, chat_id: int) -> None:
+    def _start_progress(self, update_db_id: int, claim_token: str, chat_id: int) -> int | None:
         """Reserve one acknowledgement before sending it; a replay never sends another."""
         with self.session_factory() as db:
             row = db.query(TelegramUpdate).filter_by(id=update_db_id, claim_token=claim_token).first()
             if not row:
-                return
+                return None
             payload = json.loads(row.payload)
             if payload.get('_progress_attempted'):
-                return
+                existing_id = payload.get('_progress_message_id')
+                return existing_id if type(existing_id) is int else None
             payload['_progress_attempted'] = True
             row.payload = json.dumps(payload, ensure_ascii=False)
             db.commit()
         try:
+            if hasattr(self.telegram_client, 'send_chat_action'):
+                try:
+                    self.telegram_client.send_chat_action(chat_id, 'typing')
+                except Exception:
+                    pass
             sent = self.telegram_client.send_message(
                 chat_id, 'Đang xử lý yêu cầu, bạn vui lòng đợi trong giây lát…')
             message_id = sent.get('message_id') if isinstance(sent, dict) else None
@@ -391,8 +398,46 @@ class TelegramAIWorker:
                         payload['_progress_message_id'] = message_id
                         row.payload = json.dumps(payload, ensure_ascii=False)
                         db.commit()
+                return message_id
         except Exception as exc:
             _logger.warning('Could not acknowledge Telegram update %s: %s', update_db_id, type(exc).__name__)
+        return None
+
+    @contextmanager
+    def _progress_heartbeat(self, chat_id: int, progress_msg_id: int | None, interval_s: float = 4.0):
+        """Keep Telegram 'typing' alive and update elapsed seconds on the progress message."""
+        stop_event = threading.Event()
+        started = time.monotonic()
+
+        def _beat() -> None:
+            while not stop_event.wait(interval_s):
+                if stop_event.is_set():
+                    break
+                elapsed = max(1, int(time.monotonic() - started))
+                try:
+                    if hasattr(self.telegram_client, 'send_chat_action'):
+                        self.telegram_client.send_chat_action(chat_id, 'typing')
+                except Exception:
+                    pass
+                if type(progress_msg_id) is int and hasattr(self.telegram_client, 'edit_message_text'):
+                    try:
+                        self.telegram_client.edit_message_text(
+                            chat_id,
+                            progress_msg_id,
+                            f'Đang xử lý yêu cầu, bạn vui lòng đợi trong giây lát… ({elapsed}s)',
+                        )
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(target=_beat, name='tg-progress-heartbeat', daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop_event.set()
+            # Must wait longer than edit_message_text's 5s HTTP timeout so an
+            # in-flight heartbeat edit can NEVER overwrite the final response.
+            thread.join(timeout=6.0)
 
     def _sweep_expired_sending(self) -> int:
         """Sweeps records with delivery_status='sending' whose lease has expired or is NULL.
@@ -736,7 +781,7 @@ class TelegramAIWorker:
                 return False
 
         # Allow the Agent to finish a PDF upload or a staged approval response.
-        self._start_progress(update_db_id, claim_token, chat_id)
+        progress_msg_id = self._start_progress(update_db_id, claim_token, chat_id)
         ai_url = f"{self.settings.AI_AGENT_BASE_URL.rstrip('/')}/internal/v1/telegram/turn"
         request_id = f"tg-{update_id}"
         reply_msg = message.get("reply_to_message") or {}
@@ -759,8 +804,9 @@ class TelegramAIWorker:
                 "Authorization": f"Bearer {self.settings.GATEWAY_TO_AGENT_SECRET}",
                 "Content-Type": "application/json",
             }
-            resp = httpx.post(ai_url, json=req_payload, headers=headers,
-                              timeout=130.0)
+            with self._progress_heartbeat(chat_id, progress_msg_id):
+                resp = httpx.post(ai_url, json=req_payload, headers=headers,
+                                  timeout=130.0)
             t_ai = time.time() - t_ai_start
             _logger.info("TIMING_AI: request_id=%s duration=%.3fs status=%s", request_id, t_ai, resp.status_code)
 
