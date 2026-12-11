@@ -1,7 +1,11 @@
 import enum
+import email.utils
+import random
 import ssl
 import threading
+import time
 import xmlrpc.client
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -50,6 +54,29 @@ class OdooNetworkError(OdooError):
     """Raised on connection timeout or network failure."""
     def __init__(self, message: str, raw_error: Any | None = None):
         super().__init__(message, error_code=OdooErrorCode.NETWORK_ERROR, raw_error=raw_error)
+
+
+class OdooRateLimitError(OdooNetworkError):
+    def __init__(self, retry_after: float | None = None):
+        super().__init__("Odoo đang giới hạn truy vấn. Vui lòng thử lại sau.")
+        self.retry_after = retry_after
+
+
+def _retry_after(error: xmlrpc.client.ProtocolError) -> float | None:
+    headers = error.headers
+    value = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            target = email.utils.parsedate_to_datetime(value)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            return max(0.0, (target - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 class OdooAccountInactiveError(OdooAccessError):
@@ -198,14 +225,29 @@ class OdooClient:
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
         kwargs = kwargs or {}
-        try:
-            models = self._get_proxy("object")
-            read_methods = {"read", "search", "search_read", "search_count", "fields_get",
+        read_methods = {"read", "search", "search_read", "search_count", "fields_get",
                             "read_group", "name_search", "name_get", "check_access_rights",
                             "check_access_rule", "default_get", "has_group"}
-            with self.xmlrpc_semaphore:
-                with outbound_slot(outbound_user_id.get(), write=method not in read_methods):
-                    return models.execute_kw(self.db, uid, secret, model, method, args, kwargs)
+        try:
+            models = self._get_proxy("object")
+            waited = 0.0
+            retries = 0
+            while True:
+                try:
+                    with self.xmlrpc_semaphore:
+                        with outbound_slot(outbound_user_id.get(), write=method not in read_methods):
+                            return models.execute_kw(self.db, uid, secret, model, method, args, kwargs)
+                except xmlrpc.client.ProtocolError as exc:
+                    if exc.errcode != 429:
+                        raise OdooNetworkError("Odoo trả lỗi HTTP khi xử lý yêu cầu.") from exc
+                    retry_after = _retry_after(exc)
+                    delay = retry_after if retry_after is not None else 0.5 * (2 ** retries) + random.uniform(0, 0.2)
+                    # Only safe reads may be retried; never retry an uncertain write.
+                    if method not in read_methods or retries >= 2 or waited + delay > 5.0:
+                        raise OdooRateLimitError(retry_after) from exc
+                    time.sleep(delay)
+                    waited += delay
+                    retries += 1
         except (TimeoutError, ConnectionError, OSError) as e:
             raise OdooNetworkError(f"Network error during Odoo call: {e}") from e
         except xmlrpc.client.Fault as e:

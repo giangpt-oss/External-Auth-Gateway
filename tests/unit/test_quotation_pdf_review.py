@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import html
 import json
 import time
 from types import SimpleNamespace
@@ -168,7 +169,9 @@ class FakeOdooClient:
             return True
         if model == "sale.order" and method == "message_post":
             self.writes.append(("message_post", args, kwargs))
-            self.notes.append({'id': 500 + len(self.notes) + 1, 'body': kwargs['body'],
+            body = (kwargs['body'] if kwargs.get('body_is_html')
+                    else f"<p>{html.escape(kwargs['body'])}</p>")
+            self.notes.append({'id': 500 + len(self.notes) + 1, 'body': body,
                                'create_date': '2026-11-24 10:01:30'})
             return None  # This Odoo tenant persists the note without returning an integer ID.
         if model == "mail.message" and method == "search_read":
@@ -197,7 +200,9 @@ class FakeOdooClient:
             self.requests = [{"id": 901, "rule_id": [14, "Manager Approval"], "res_id": 97}]
             return True
         if model == "studio.approval.rule" and method == "set_approval":
-            self.entries = [{"id": 801, "rule_id": [14, "Manager Approval"], "res_id": 97, "approved": kwargs["approved"]}]
+            self.entries = [{"id": 801, "rule_id": [14, "Manager Approval"],
+                             "res_id": 97, "approved": kwargs["approved"],
+                             "user_id": [uid, "Trưởng phòng"]}]
             return True
         if model == "studio.approval.request" and method == "search_read":
             return deepcopy(self.requests)
@@ -392,6 +397,107 @@ def test_feedback_context_is_scoped_to_bound_approver_chat():
         telegram_user_id=101, chat_id=101, telegram_binding_id='bind-101')) == {'has_approver_pdf': False}
 
 
+@pytest.mark.parametrize('outcome', ['confirmed', 'unknown'])
+def test_manual_feedback_recovery_is_one_shot_and_never_reposts_odoo(tmp_path, monkeypatch, outcome):
+    sf = sessionmaker(bind=create_engine(f"sqlite:///{tmp_path / 'gateway.db'}"))
+    Base.metadata.create_all(sf.kw['bind'])
+    approver_token, sale_token = 'a' * 24, 'b' * 24
+    with sf() as db:
+        db.add_all([
+            User(id=1, tenant='https://odoo.invalid', database='db', odoo_uid=29,
+                 login='sale', name='Trần Minh Trúc', active=True),
+            User(id=2, tenant='https://odoo.invalid', database='db', odoo_uid=27,
+                 login='approver', name='Giang Phạm Trường', active=True),
+            TelegramConnection(user_id=1, telegram_user_id=101, private_chat_id=101,
+                               binding_id='bind-sale', status='connected'),
+            pdf_review.QuotationPdfToken(token=approver_token, role='approver', user_id=2,
+                tenant='https://odoo.invalid', database='db', chat_id=202,
+                telegram_binding_id='bind-approver', order_id=161, order_name='S00162',
+                company_id=1, order_version='v1', message_id=691, requester_user_id=1,
+                requester_chat_id=101, requester_binding_id='bind-sale', active=0,
+                created_at=time.time()),
+            pdf_review.QuotationPdfToken(token=sale_token, role='sale', user_id=1,
+                tenant='https://odoo.invalid', database='db', chat_id=101,
+                telegram_binding_id='bind-sale', order_id=161, order_name='S00162',
+                company_id=1, order_version='v1', message_id=None, active=1,
+                created_at=time.time()),
+            pdf_review.QuoteApprovalDelivery(token='qfb_' + approver_token,
+                pdf_token=approver_token, rule_id=14, approver_user_id=27,
+                order_id=161, company_id=1, version='v1', chat_id=202,
+                telegram_user_id=202, binding_id='bind-approver', message_id=None,
+                status='delivery_unknown', feedback_text='Chỉnh số lượng lên 6',
+                created_at=time.time()),
+        ])
+        db.commit()
+    fake_odoo = Mock()
+    fake_odoo.execute.return_value = [{'id': 161, 'user_id': [29, 'Trần Minh Trúc'],
+                                       'company_id': [1, 'Company']}]
+    ctx = VerifiedContext(user=SimpleNamespace(id=2, odoo_uid=27, name='Giang Phạm Trường',
+                                               tenant='https://odoo.invalid', database='db'),
+                          service=SimpleNamespace(client=fake_odoo), secret='fixture',
+                          company_ids=[1], default_company_id=1, session_factory=sf)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        session_factory=sf, settings=SimpleNamespace(TELEGRAM_BOT_TOKEN='mock-token'))))
+    monkeypatch.setattr(pdf_review, '_read_order_for_token', lambda *_: {
+        'id': 161, 'name': 'S00162', 'state': 'draft', 'user_id': [29, 'Trần Minh Trúc']})
+    monkeypatch.setattr(pdf_review, '_order_version', lambda _: 'v1')
+    verified = Mock(return_value=15075)
+    monkeypatch.setattr(pdf_review, '_verified_feedback_note', verified)
+    sent = []
+
+    def send_message(chat_id, text, **kwargs):
+        sent.append((chat_id, text, kwargs))
+        if outcome == 'unknown':
+            raise pdf_review.TelegramDeliveryUnknownError('mock missing response')
+        return {'message_id': 701}
+
+    monkeypatch.setattr(pdf_review, 'TelegramClient', lambda _token: SimpleNamespace(send_message=send_message))
+    args = {'order_id': 161, 'operator': 'test operator', 'reason': 'sale reported no message'}
+    ready = pdf_review.recover_unknown_feedback_delivery(request, ctx, **args)
+    assert ready['status'] == 'ready' and ready['note_id'] == 15075
+    assert sent == []
+    result = pdf_review.recover_unknown_feedback_delivery(request, ctx, **args, execute=True)
+    assert result['status'] == ('delivered' if outcome == 'confirmed' else 'delivery_unknown')
+    assert len(sent) == 1 and sent[0][0] == 101
+    assert 'Chỉnh số lượng lên 6' in sent[0][1]
+    assert sent[0][2]['inline_keyboard'][0][0]['callback_data'] == 'qedit:' + sale_token
+    assert pdf_review.recover_unknown_feedback_delivery(request, ctx, **args, execute=True)['status'] == 'blocked'
+    with sf() as db:
+        receipt = db.get(pdf_review.QuoteApprovalDelivery, 'qfb_' + approver_token)
+        edit_token = db.get(pdf_review.QuotationPdfToken, sale_token)
+        assert receipt.status == ('delivered' if outcome == 'confirmed' else 'manual_unknown')
+        assert receipt.message_id == (701 if outcome == 'confirmed' else None)
+        assert edit_token.message_id == (701 if outcome == 'confirmed' else None)
+    verified.assert_called()
+    assert fake_odoo.execute.call_count >= 1
+    assert all(call.args[3] == 'read' for call in fake_odoo.execute.call_args_list)
+
+
+def test_feedback_note_escapes_user_text_and_reconciles_new_and_old_body():
+    feedback = 'Giữ A & B <mẫu> > C\nDòng hai: & < >'
+    name = 'Giang & Trường'
+    body = pdf_review._feedback_note_body(name, feedback)
+    assert body == ('<p>Góp ý duyệt từ Giang &amp; Trường:<br/>'
+                    'Giữ A &amp; B &lt;mẫu&gt; &gt; C<br/>'
+                    'Dòng hai: &amp; &lt; &gt;</p>')
+
+    receipt = SimpleNamespace(created_at=time.time(), approver_user_id=24,
+                              feedback_text=feedback)
+    adapter = Mock()
+    adapter.call.return_value = [{'id': 501, 'body': body}]
+    assert pdf_review._verified_feedback_note(adapter, receipt, {'id': 97}, name) == 501
+    adapter.call.assert_called_once()
+
+    # Existing pending receipts still reconcile their escaped legacy note.
+    old_feedback = 'Giữ A & B <mẫu> > C'
+    old_receipt = SimpleNamespace(created_at=time.time(), approver_user_id=24,
+                                  feedback_text=old_feedback)
+    old_body = (f'<p>&lt;p&gt;&lt;b&gt;Góp ý duyệt từ Giang &amp; Trường:'
+                f'&lt;/b&gt; {html.escape(old_feedback)}&lt;/p&gt;</p>')
+    adapter.call.return_value = [{'id': 502, 'body': old_body}]
+    assert pdf_review._verified_feedback_note(adapter, old_receipt, {'id': 97}, name) == 502
+
+
 def test_pdf_lifecycle_edit_submit_feedback_and_grant(monkeypatch):
     sf = sessionmaker(bind=create_engine("sqlite://"))
     Base.metadata.create_all(sf.kw["bind"])
@@ -491,6 +597,7 @@ def test_pdf_lifecycle_edit_submit_feedback_and_grant(monkeypatch):
     fb_res = pdf_review.decide_approval_pdf(request, mgr_ctx, 2, mgr_scope, token=appr_token, feedback="Giảm số lượng xuống 4")
     assert fb_res["status"] == "recorded_not_delivered"
     assert len([write for write in odoo.writes if write[0] == "message_post"]) == 1
+    assert next(write[2] for write in odoo.writes if write[0] == 'message_post')['body_is_html'] is True
     with sf() as db:
         db.query(pdf_review.QuoteApprovalDelivery).filter_by(
             token='qfb_' + appr_token).update({'status': 'delivering'})
@@ -592,4 +699,7 @@ def test_pdf_lifecycle_edit_submit_feedback_and_grant(monkeypatch):
     final_approver_token = sent_docs[-1][2]['inline_keyboard'][0][0]['callback_data'].split(':')[1]
     granted = pdf_review.decide_approval_pdf(request, mgr_ctx, 2, mgr_scope, token=final_approver_token)
     assert granted["status"] == "approved"
+    with sf() as db:
+        assert db.get(pdf_review.QuoteApprovalDelivery,
+                      'qac_' + final_approver_token).odoo_entry_id == 801
     assert any(chat_id == 101 and "phê duyệt" in msg for chat_id, msg in sent_msgs)

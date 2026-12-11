@@ -14,8 +14,19 @@ from app.odoo.client import (
     OdooClient,
     OdooExternalUserError,
     OdooNetworkError,
+    OdooRateLimitError,
 )
 from app.odoo.service import OdooService
+
+
+def rate_limit_response(exc: OdooRateLimitError) -> HTTPException:
+    wait = exc.retry_after
+    headers = {"Retry-After": str(max(1, int(wait + 0.999)))} if wait is not None else None
+    return HTTPException(
+        status_code=429,
+        detail={"code": "ODOO_RATE_LIMIT", "message": "Odoo đang giới hạn truy vấn. Nháp đã được giữ; vui lòng thử lại sau."},
+        headers=headers,
+    )
 
 
 def _verify_odoo_account(odoo_svc: OdooService | None, uid: int, secret: str) -> dict[str, Any]:
@@ -47,6 +58,8 @@ def _verify_odoo_account(odoo_svc: OdooService | None, uid: int, secret: str) ->
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "ODOO_CREDENTIAL_INVALID", "message": f"Xác thực Odoo thất bại: {e}"},
         ) from e
+    except OdooRateLimitError as e:
+        raise rate_limit_response(e) from e
     except OdooNetworkError as e:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

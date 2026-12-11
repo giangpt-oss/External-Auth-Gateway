@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock, patch
+import xmlrpc.client
 
 import httpx
 import pytest
@@ -9,7 +10,70 @@ from app.odoo.client import (
     OdooAuthError,
     OdooClient,
     OdooNetworkError,
+    OdooRateLimitError,
 )
+
+
+def test_read_429_obeys_retry_after_then_succeeds(monkeypatch):
+    client = OdooClient('https://test.odoo.com', 'test_db')
+    proxy = MagicMock()
+    proxy.execute_kw.side_effect = [
+        xmlrpc.client.ProtocolError('https://test.odoo.com/xmlrpc/2/object', 429, 'Too Many Requests', {'Retry-After': '2'}),
+        [{'id': 7}],
+    ]
+    monkeypatch.setattr(client, '_get_proxy', lambda _: proxy)
+    sleeps = []
+    monkeypatch.setattr('app.odoo.client.time.sleep', sleeps.append)
+    assert client.execute(7, 'secret', 'res.users', 'read', [[7]]) == [{'id': 7}]
+    assert sleeps == [2.0]
+    assert proxy.execute_kw.call_count == 2
+    client.close()
+
+
+def test_429_never_retries_write_or_waits_beyond_budget(monkeypatch):
+    client = OdooClient('https://test.odoo.com', 'test_db')
+    proxy = MagicMock()
+    proxy.execute_kw.side_effect = xmlrpc.client.ProtocolError(
+        'https://test.odoo.com/xmlrpc/2/object', 429, 'Too Many Requests', {'Retry-After': '30'})
+    monkeypatch.setattr(client, '_get_proxy', lambda _: proxy)
+    sleep = MagicMock()
+    monkeypatch.setattr('app.odoo.client.time.sleep', sleep)
+    for method in ('create', 'read'):
+        with pytest.raises(OdooRateLimitError) as error:
+            client.execute(7, 'secret', 'sale.order', method, [[]])
+        assert error.value.retry_after == 30
+    assert proxy.execute_kw.call_count == 2
+    sleep.assert_not_called()
+    client.close()
+
+
+def test_read_429_without_header_has_bounded_backoff(monkeypatch):
+    client = OdooClient('https://test.odoo.com', 'test_db')
+    proxy = MagicMock()
+    proxy.execute_kw.side_effect = xmlrpc.client.ProtocolError(
+        'https://test.odoo.com/xmlrpc/2/object', 429, 'Too Many Requests', {})
+    monkeypatch.setattr(client, '_get_proxy', lambda _: proxy)
+    monkeypatch.setattr('app.odoo.client.random.uniform', lambda _start, _end: 0)
+    sleeps = []
+    monkeypatch.setattr('app.odoo.client.time.sleep', sleeps.append)
+    with pytest.raises(OdooRateLimitError):
+        client.execute(7, 'secret', 'res.users', 'read', [[7]])
+    assert sleeps == [0.5, 1.0]
+    assert proxy.execute_kw.call_count == 3
+    client.close()
+
+
+def test_account_rate_limit_is_not_bad_credentials():
+    from app.internal.dependencies import _verify_odoo_account
+    from fastapi import HTTPException
+    service = MagicMock()
+    service.validate_user_account.side_effect = OdooRateLimitError(8)
+    with pytest.raises(HTTPException) as error:
+        _verify_odoo_account(service, 7, 'secret')
+    assert error.value.status_code == 429
+    assert error.value.detail['code'] == 'ODOO_RATE_LIMIT'
+    assert error.value.headers == {'Retry-After': '8'}
+    assert 'secret' not in error.value.detail['message']
 
 
 @respx.mock
