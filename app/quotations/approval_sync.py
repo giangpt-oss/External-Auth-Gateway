@@ -96,7 +96,7 @@ def _already_decided_via_telegram(sf, row, entry) -> bool:
             QuoteApprovalDelivery.rule_id == rule_id,
             QuoteApprovalDelivery.approver_user_id == actor_uid,
             QuoteApprovalDelivery.status.in_((
-                "approved", "approved_pending", "confirming",
+                "deciding", "approved", "approved_pending", "confirming",
                 "confirmed", "confirm_error", "confirm_unknown",
             )),
         ).first() is not None

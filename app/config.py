@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     TELEGRAM_WEB_CLIENT_SECRET: str = ""
     TELEGRAM_WEB_BASE_URL: str = ""
     ENABLE_QUOTATION_APPROVAL_SYNC: bool = False
+    ENABLE_QUOTATION_EVENT_SYNC: bool = False
+    QUOTATION_EVENT_SYNC_INTERVAL: int = 120
 
     @property
     def telegram_web_configured(self) -> bool:

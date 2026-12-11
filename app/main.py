@@ -36,9 +36,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         quote_worker = None
         quote_execution_worker = None
         approval_sync_worker = None
+        quotation_event_sync_worker = None
         workspace_worker = None
         drive_index_worker = None
         if settings.ENABLE_QUOTATIONS and settings.APP_ENV != 'test':
+            if settings.ENABLE_QUOTATION_EVENT_SYNC and settings.ENABLE_QUOTATION_APPROVAL_SYNC:
+                raise RuntimeError('Chỉ bật một bộ đồng bộ duyệt Odoo để tránh gửi Telegram trùng.')
             from app.quotations.jobs import QuotePreparationWorker
             quote_worker = QuotePreparationWorker(settings, session_factory)
             quote_worker.start()
@@ -49,6 +52,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 from app.quotations.approval_sync import ApprovalSyncWorker
                 approval_sync_worker = ApprovalSyncWorker(settings, session_factory)
                 approval_sync_worker.start()
+            if settings.ENABLE_QUOTATION_EVENT_SYNC:
+                from app.quotations.event_sync import QuotationEventSyncWorker
+                quotation_event_sync_worker = QuotationEventSyncWorker(settings, session_factory)
+                quotation_event_sync_worker.start()
         if settings.ENABLE_REPORTING and settings.APP_ENV != "test":
             from app.reporting.worker import ReportWorker
             report_worker = ReportWorker(settings, session_factory)
@@ -188,6 +195,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             quote_execution_worker.stop()
         if approval_sync_worker:
             approval_sync_worker.stop()
+        if quotation_event_sync_worker:
+            quotation_event_sync_worker.stop()
         if drive_index_worker:
             await drive_index_worker.stop()
         if workspace_worker:

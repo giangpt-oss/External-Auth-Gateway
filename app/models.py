@@ -376,6 +376,7 @@ try:
     import app.quotations.jobs
     import app.quotations.tracking  # noqa: F401
     import app.quotations.interaction  # noqa: F401
+    import app.quotations.event_sync  # noqa: F401
     import app.quotations.approval  # noqa: F401
 except ImportError:
     pass

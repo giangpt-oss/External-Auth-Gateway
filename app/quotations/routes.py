@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field
 
 from app.internal.security import verify_agent_secret
-from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError
+from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError, OdooRateLimitError
+from app.internal.dependencies import rate_limit_response
 from app.quotations.approval import read_approval_status
 from app.quotations.service import QuotationService, QuotationValidationError
 from app.reporting.context import authenticated_context
@@ -98,6 +99,8 @@ def lookup(user_id: int, request: Request, kind: str, query: str = "", company_i
             return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).lookup(kind, query, company_id)
         except OdooAccessError as exc:
             raise HTTPException(403, str(exc)) from exc
+        except OdooRateLimitError as exc:
+            raise rate_limit_response(exc) from exc
         except OdooNetworkError as exc:
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:

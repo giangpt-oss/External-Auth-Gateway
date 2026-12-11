@@ -1,4 +1,4 @@
-"""Quotation RPC boundary. Never invokes form onchange or private Odoo methods."""
+"""Quotation RPC boundary for validated quotation reads and writes."""
 
 import math
 import re
@@ -309,6 +309,37 @@ class QuotationService:
         fields = [field for field in OPTIONAL_FIELDS if field not in
                   ('user_id', 'client_order_ref', 'origin')]
         raw = self._rpc('sale.order', 'default_get', [fields], company_id, context=context)
+        # Odoo 19 computes several editable sale.order fields after form inputs
+        # are applied. default_get alone omits team_id and warehouse_id even
+        # though the quotation form and the eventual create compute them.
+        # onchange operates on an unsaved pseudo-record: it does not create an
+        # order. Include empty computed fields so Odoo actually evaluates them.
+        form_inputs = {'company_id': company_id, 'user_id': sale['id']}
+        for field, value in (('partner_id', partner_id), ('pricelist_id', pricelist_id),
+                             ('payment_term_id', payment_term_id)):
+            if value is not None:
+                form_inputs[field] = value
+        computed_meta = self._rpc('sale.order', 'fields_get',
+                                  [fields], company_id, attributes=['depends'])
+        computed = [field for field in fields
+                    if computed_meta.get(field, {}).get('depends')]
+        form = dict(form_inputs)
+        for field in computed:
+            if field not in form:
+                form[field] = raw.get(field, False)
+        spec = {field: {} for field in (*form_inputs, *computed)}
+        changed = [field for field in ('company_id', 'user_id', 'partner_id',
+                                       'pricelist_id', 'payment_term_id') if field in form_inputs]
+        onchange_fields = set()
+        if computed:
+            response = self._rpc('sale.order', 'onchange', [[], form, changed, spec],
+                                 company_id, context=context)
+            if not isinstance(response, dict) or not isinstance(response.get('value'), dict):
+                raise QuotationValidationError('Odoo không trả giá trị mặc định hợp lệ cho báo giá.')
+            for field in computed:
+                if field in response['value']:
+                    raw[field] = response['value'][field]
+                    onchange_fields.add(field)
         if fiscal_position_id is not None:
             raw['fiscal_position_id'] = fiscal_position_id
         elif 'fiscal_position_id' not in raw and partner:
@@ -354,7 +385,8 @@ class QuotationService:
                     continue
             if kind not in ('boolean', 'many2one') and value in (False, None, ''):
                 continue
-            if field == 'team_id' and selected_user_id not in (None, self.uid):
+            if (field == 'team_id' and selected_user_id not in (None, self.uid)
+                    and field not in onchange_fields):
                 continue
             try:
                 self.optional_values({field: value}, company_id)

@@ -38,6 +38,7 @@ class QuoteApprovalDelivery(Base):
     message_id = Column(Integer, nullable=True)
     status = Column(String(24), nullable=False, default='pending')
     feedback_text = Column(Text, nullable=True)
+    odoo_entry_id = Column(Integer, nullable=True)
     created_at = Column(Float, nullable=False, default=time.time)
 
 

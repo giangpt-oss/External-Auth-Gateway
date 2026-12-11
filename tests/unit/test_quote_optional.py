@@ -92,6 +92,8 @@ def test_optional_defaults_are_read_only_and_validated(monkeypatch):
     calls = []
     def rpc(model, method, args, *a, **kw):
         calls.append((model, method))
+        if method == 'fields_get':
+            return {}
         if method == 'default_get':
             return {'team_id': 8, 'warehouse_id': False,
                     'require_signature': True, 'require_payment': False,
@@ -135,6 +137,8 @@ def test_optional_defaults_use_company_settings_and_draft_context_without_create
     user_defaults = {'sale_team_id': False, 'property_warehouse_id': False}
     def rpc(model, method, args, *a, **kw):
         calls.append((model, method, kw.get('context')))
+        if method == 'fields_get':
+            return {}
         if method == 'check_access_rights':
             return True
         if method == 'default_get':
@@ -163,3 +167,47 @@ def test_optional_defaults_use_company_settings_and_draft_context_without_create
     with_user_defaults = service.optional_defaults(3, 29, 11, 5, 6)
     assert with_user_defaults['items']['team_id']['value'] == 8
     assert with_user_defaults['items']['warehouse_id']['value'] == 10
+
+
+def test_computed_form_defaults_use_unsaved_onchange_and_selected_sale(monkeypatch):
+    service = fixture_service(monkeypatch)
+    monkeypatch.setattr(service, 'salesperson', lambda selected_user_id=None, company_id=None:
+                        {'id': selected_user_id or 29, 'name': 'Sale'})
+    monkeypatch.setattr(service, '_record', lambda model, record_id, company_id, fields=None:
+                        {'id': record_id, 'display_name': {8: 'Team from Odoo',
+                                                        10: 'Warehouse from Odoo'}.get(record_id, 'Record')})
+    calls = []
+
+    def rpc(model, method, args, *a, **kw):
+        calls.append((model, method, args, kw))
+        if method == 'default_get':
+            return {'picking_policy': 'direct'}
+        if method == 'fields_get':
+            return {'team_id': {'depends': ['user_id']},
+                    'warehouse_id': {'depends': ['user_id', 'company_id']}}
+        if method == 'onchange':
+            assert args[0] == []
+            assert args[1]['user_id'] == 27
+            assert args[1]['team_id'] is False and args[1]['warehouse_id'] is False
+            assert args[2] == ['company_id', 'user_id', 'partner_id',
+                               'pricelist_id', 'payment_term_id']
+            return {'value': {'team_id': 8, 'warehouse_id': 10}}
+        if method == 'check_access_rights':
+            return True
+        if model == 'res.users':
+            return [{'id': 27, 'sale_team_id': False, 'property_warehouse_id': False}]
+        if model == 'res.company':
+            return [{'id': 3}]
+        if model in ('crm.team', 'stock.warehouse') and method == 'search_read':
+            record_id = args[0][-1][2]
+            return [{'id': record_id, 'display_name': {8: 'Team from Odoo',
+                                                       10: 'Warehouse from Odoo'}[record_id]}]
+        return []
+
+    service._rpc = rpc
+    result = service.optional_defaults(3, 27, 11, 5, 6)
+    assert result['items']['team_id']['value'] == 8
+    assert result['items']['team_id']['label'] == 'Team from Odoo'
+    assert result['items']['warehouse_id']['value'] == 10
+    assert result['items']['warehouse_id']['label'] == 'Warehouse from Odoo'
+    assert all(method not in ('create', 'write') for _, method, _, _ in calls)
