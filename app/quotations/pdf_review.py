@@ -59,16 +59,13 @@ class QuotationPdfToken(Base):
 
 
 def sale_pdf_keyboard(token: str, *, can_request_approval: bool) -> list[list[dict[str, str]]]:
-    row = [{"text": "Chỉnh sửa", "callback_data": f"qedit:{token}"}]
-    if can_request_approval:
-        row.append({"text": "Xác nhận gửi duyệt", "callback_data": f"qappr:{token}"})
-    return [row]
+    return [[{"text": "Xác nhận gửi duyệt", "callback_data": f"qappr:{token}"}]] if can_request_approval else []
 
 
 def approver_pdf_keyboard(token: str) -> list[list[dict[str, str]]]:
     return [[
         {"text": "Phê duyệt", "callback_data": f"qgrant:{token}"},
-        {"text": "Yêu cầu chỉnh sửa", "callback_data": f"qfeed:{token}"},
+        {"text": "Huỷ duyệt", "callback_data": f"qreject:{token}"},
     ]]
 
 
@@ -99,6 +96,8 @@ def _can_request_approval(settings: Any, order: dict[str, Any]) -> bool:
     if not getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
         return False
     approval = order.get("approval") or {}
+    # A rejected quotation may be edited and explicitly resubmitted. The
+    # submit handler verifies that edit before invoking Studio's revoke action.
     return approval.get("status") not in ("pending", "approved")
 
 
@@ -346,6 +345,43 @@ def open_sale_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) 
     }
 
 
+def resolve_sale_pdf_context(request, ctx, user_id: int, scope: TelegramScope, *,
+                             name: str | None = None,
+                             reply_to_message_id: int | None = None) -> dict[str, Any]:
+    """Select only a delivered PDF from this authenticated private chat."""
+    sf = request.app.state.session_factory
+    with sf() as db:
+        rows = db.query(QuotationPdfToken).filter_by(
+            role='sale', user_id=user_id, tenant=ctx.user.tenant,
+            database=ctx.user.database, chat_id=scope.chat_id,
+            telegram_binding_id=scope.telegram_binding_id, active=1,
+        ).filter(QuotationPdfToken.message_id.isnot(None)).order_by(
+            QuotationPdfToken.created_at.desc()).all()
+        candidates = [(row.token, row.order_name, row.message_id, row.created_at)
+                      for row in rows if time.time() - (row.created_at or 0) <= TOKEN_TTL_SECONDS]
+    if reply_to_message_id is not None:
+        candidates = [row for row in candidates if row[2] == reply_to_message_id]
+    if name:
+        candidates = [row for row in candidates if row[1].upper() == name.upper()]
+    if not candidates:
+        return {'status': 'not_found', 'message':
+                'Chưa xác định được PDF báo giá trong phiên Telegram này. Hãy nêu mã báo giá hoặc trả lời đúng PDF hiện hành.'}
+    if not name and reply_to_message_id is None and len(candidates) > 1:
+        recent = [row for row in candidates if time.time() - row[3] <= 30 * 60]
+        if len(recent) == 1:
+            candidates = recent
+        else:
+            names = ', '.join(sorted({row[1] for row in candidates}))
+            return {'status': 'ambiguous', 'message':
+                    f'Bạn muốn sửa báo giá nào? Hãy nêu mã báo giá hoặc trả lời PDF tương ứng: {names}.'}
+    if len(candidates) != 1:
+        return {'status': 'ambiguous', 'message':
+                'Có nhiều PDF phù hợp. Hãy trả lời trực tiếp đúng PDF báo giá cần sửa.'}
+    token = candidates[0][0]
+    opened = open_sale_pdf(request, ctx, user_id, scope, token)
+    return {'token': token, **opened} if opened.get('status') == 'OK' else opened
+
+
 def retry_sale_pdf(
     request,
     ctx,
@@ -477,6 +513,7 @@ def edit_sale_pdf(
     token: str,
     line_id: int | None = None,
     quantity: float | None = None,
+    price_unit: float | None = None,
     payment_term_id: int | None = None,
     pricelist_id: int | None = None,
     validity_date: str | None = None,
@@ -497,16 +534,26 @@ def edit_sale_pdf(
         return {"status": "stale", "message": f"Báo giá {order['name']} đã được cập nhật ở nơi khác. Hãy lấy PDF mới trước khi sửa."}
     if order.get("state") != "draft":
         return {"status": "locked", "message": f"Báo giá {order['name']} không còn là bản nháp nên không thể chỉnh sửa."}
+    line_edit = line_id is not None or quantity is not None or price_unit is not None
+    line_values: dict[str, float] = {}
+    old_line = None
+    if line_edit:
+        lid = _id(line_id, "line_id")
+        if quantity is not None:
+            line_values['product_uom_qty'] = _number(quantity, "Số lượng", positive=True)
+        if price_unit is not None:
+            line_values['price_unit'] = _number(price_unit, "Đơn giá")
+        if not line_values:
+            raise QuotationValidationError("Chưa xác định số lượng hoặc đơn giá cần sửa.")
+        old_line = next((item for item in order.get('lines') or [] if item.get('id') == lid), None)
+        if lid not in (order.get("order_line") or []) or old_line is None:
+            raise QuotationValidationError("Dòng sản phẩm không thuộc báo giá đã chọn.")
     if getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
         approval = read_approval_status(ctx, order)
         if approval.get("status") == "pending":
             # Validate the requested edit and Odoo write rights before closing
             # the old Studio request. Invalid input must leave it untouched.
-            if line_id is not None or quantity is not None:
-                checked_line = _id(line_id, "line_id")
-                _number(quantity, "Số lượng", positive=True)
-                if checked_line not in (order.get("order_line") or []):
-                    raise QuotationValidationError("Dòng sản phẩm không thuộc báo giá đã chọn.")
+            if line_edit:
                 if not svc._rpc("sale.order.line", "check_access_rights", ["write", False]):
                     raise OdooAccessError("Tài khoản không có quyền cập nhật dòng báo giá.")
             elif payment_term_id is not None:
@@ -538,14 +585,10 @@ def edit_sale_pdf(
     if not svc._rpc("sale.order", "check_access_rights", ["write", False]):
         raise OdooAccessError("Tài khoản không có quyền cập nhật báo giá trên Odoo.")
 
-    if line_id is not None or quantity is not None:
-        lid = _id(line_id, "line_id")
-        qty = _number(quantity, "Số lượng", positive=True)
-        if lid not in (order.get("order_line") or []):
-            raise QuotationValidationError("Dòng sản phẩm không thuộc báo giá đã chọn.")
+    if line_edit:
         if not svc._rpc("sale.order.line", "check_access_rights", ["write", False]):
             raise OdooAccessError("Tài khoản không có quyền cập nhật dòng báo giá.")
-        svc._rpc("sale.order.line", "write", [[lid], {"product_uom_qty": qty}], company_id)
+        svc._rpc("sale.order.line", "write", [[lid], line_values], company_id)
     elif payment_term_id is not None:
         ptid = _id(payment_term_id, "payment_term_id")
         svc._record("account.payment.term", ptid, company_id, ["id", "display_name"])
@@ -575,11 +618,15 @@ def edit_sale_pdf(
         db.commit()
 
     updated = _read_order_for_token(ctx, order["id"], company_id)
-    if line_id is not None or quantity is not None:
+    if line_edit:
         verified_line = next((item for item in updated['lines'] if item['id'] == lid), None)
-        if not verified_line or abs(float(verified_line['product_uom_qty']) - qty) > 1e-6:
+        expected_line = {field: line_values.get(field, old_line[field])
+                         for field in ('product_uom_qty', 'price_unit')}
+        if not verified_line or any(
+                abs(float(verified_line[field]) - expected) > 1e-6
+                for field, expected in expected_line.items()):
             return {'status': 'saved_pdf_failed', 'order_id': order['id'], 'name': order['name'],
-                    'message': f"Chưa xác minh được số lượng đã sửa trên Odoo cho báo giá {order['name']}. Hãy kiểm tra Odoo trước khi gửi duyệt."}
+                    'message': f"Chưa xác minh được số lượng và đơn giá của báo giá {order['name']} sau khi sửa trên Odoo. Hãy kiểm tra Odoo trước khi gửi duyệt."}
     from app.quotations.event_sync import record_odoo_note_telegram_edit
     record_odoo_note_telegram_edit(sf, row, updated)
     _mark_feedback_edited(sf, order['id'], company_id)
@@ -791,6 +838,84 @@ def _deliver_pending_approval_pdfs(request, ctx, adapter, state, order,
     return delivered_count, uncertain_count, missing_names, failed_names, delivered_names, later_names, uncertain_names
 
 
+def _reopen_studio_after_rejection(request, ctx, row, order, state, scope):
+    """Revoke only the prior reviewer's rejection after a verified new PDF."""
+    sf = request.app.state.session_factory
+    settings = request.app.state.settings
+    with sf() as db:
+        matches = db.query(QuoteApprovalDelivery).filter_by(
+            order_id=row.order_id, company_id=row.company_id, status='rejected',
+        ).filter(QuoteApprovalDelivery.token.like('qac_%')).order_by(
+            QuoteApprovalDelivery.created_at.desc()).all()
+        current = [item for item in matches if item.odoo_entry_id and any(
+            entry.get('id') == item.odoo_entry_id and entry.get('approved') is False
+            for entry in state.get('entries') or [])]
+        if len(current) != 1:
+            return {'status': 'stale', 'message':
+                    'Không xác minh được đúng một quyết định từ chối Studio để Thu hồi. Cần đối soát Odoo.'}
+        rejected = current[0]
+        if (row.order_version == rejected.version or
+                row.created_at <= rejected.created_at):
+            return {'status': 'edit_required', 'message':
+                    f'Báo giá {order["name"]} cần được sale sửa và nhận PDF mới trước khi gửi duyệt lại.'}
+        prior_pdf = db.get(QuotationPdfToken, rejected.pdf_token)
+        reviewer = db.get(User, prior_pdf.user_id) if prior_pdf else None
+        if (not prior_pdf or not reviewer or not reviewer.active or not reviewer.credential
+                or reviewer.tenant != row.tenant or reviewer.database != row.database
+                or reviewer.odoo_uid != rejected.approver_user_id):
+            return {'status': 'error', 'message':
+                    'Không còn liên kết Odoo hợp lệ của người đã từ chối để Thu hồi trên Studio.'}
+        reviewer_uid = reviewer.odoo_uid
+        encrypted_secret = reviewer.credential.encrypted_secret
+        rule_id, entry_id = rejected.rule_id, rejected.odoo_entry_id
+        receipt_key = 'qrv_' + row.token
+        prior_receipt = db.get(QuoteApprovalDelivery, receipt_key)
+        if prior_receipt is None:
+            db.add(QuoteApprovalDelivery(
+                token=receipt_key, pdf_token=row.token, rule_id=rule_id,
+                approver_user_id=reviewer_uid, order_id=row.order_id,
+                company_id=row.company_id, version=row.order_version,
+                chat_id=row.chat_id, telegram_user_id=scope.telegram_user_id,
+                binding_id=row.telegram_binding_id, status='revoking',
+                odoo_entry_id=entry_id, created_at=time.time()))
+            try:
+                db.commit()
+            except IntegrityError:
+                return {'status': 'in_progress', 'message':
+                        'Thao tác Thu hồi Studio đang được xử lý; chưa gửi yêu cầu duyệt thứ hai.'}
+            first_attempt = True
+        else:
+            first_attempt = False
+            if (prior_receipt.odoo_entry_id != entry_id or prior_receipt.rule_id != rule_id
+                    or prior_receipt.version != row.order_version):
+                return {'status': 'stale', 'message': 'Mốc Thu hồi Studio không khớp PDF hiện hành.'}
+    from app.security import decrypt_secret
+    reviewer_secret = decrypt_secret(encrypted_secret, settings.ENCRYPTION_KEY)
+    reviewer_adapter = QuotationApproval(ctx.service.client, reviewer_uid,
+                                         reviewer_secret, row.company_id)
+    if first_attempt:
+        try:
+            reviewer_adapter.revoke_own_rejection(row.order_id, rule_id, entry_id)
+        except OdooError as exc:
+            logger.warning('Studio revoke needs reconciliation order_id=%s cause=%s',
+                           row.order_id, type(exc).__name__)
+    try:
+        checked = reviewer_adapter.inspect(row.order_id)
+    except OdooError:
+        checked = None
+    if checked is None or any(entry.get('id') == entry_id for entry in checked['entries']):
+        with sf() as db:
+            db.query(QuoteApprovalDelivery).filter_by(token=receipt_key).update(
+                {'status': 'revoke_unknown'})
+            db.commit()
+        return {'status': 'in_progress', 'message':
+                'Chưa xác minh được kết quả Thu hồi trên Studio; không tự lặp thao tác ghi.'}
+    with sf() as db:
+        db.query(QuoteApprovalDelivery).filter_by(token=receipt_key).update({'status': 'revoked'})
+        db.commit()
+    return None
+
+
 def submit_pdf_approval(request, ctx, user_id: int, scope: TelegramScope, token: str) -> dict[str, Any]:
     settings = request.app.state.settings
     if not getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
@@ -810,10 +935,21 @@ def submit_pdf_approval(request, ctx, user_id: int, scope: TelegramScope, token:
 
     if _feedback_edit_required(sf, order['id'], row.company_id, row.order_version):
         return {"status": "edit_required", "message":
-                f"Báo giá {order['name']} đang chờ sales sửa theo góp ý. Hãy dùng nút Chỉnh sửa, nhận PDF mới rồi mới gửi duyệt lại."}
+                f"Báo giá {order['name']} đang chờ sales sửa theo góp ý. Hãy nhập yêu cầu sửa kèm mã báo giá hoặc trả lời PDF; kiểm tra PDF mới rồi mới gửi duyệt lại."}
 
     adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret, row.company_id)
     initial_state = adapter.inspect(order["id"])
+    reopened_rejection = initial_state.get('status') == 'rejected'
+    if reopened_rejection:
+        recovery = _reopen_studio_after_rejection(request, ctx, row, order, initial_state, scope)
+        if recovery is not None:
+            return recovery
+        initial_state = adapter.inspect(order['id'])
+        # Native Studio revoke may keep its pending request. Reuse that request
+        # for the verified new PDF; do not erase it or create a duplicate.
+        if initial_state.get('status') not in ('not_requested', 'pending') or initial_state.get('entries'):
+            return {'status': 'in_progress', 'message':
+                    'Studio chưa xác nhận vòng duyệt có thể gửi lại; chưa gửi PDF duyệt mới.'}
     if initial_state.get("status") in ("approved", "rejected"):
         return {"status": "stale", "message": "Báo giá đã có kết quả duyệt trên Odoo."}
 
@@ -940,11 +1076,161 @@ def open_approval_pdf(request, ctx, user_id: int, scope: TelegramScope, token: s
     if state["status"] != "pending" or not candidates:
         return {"status": "stale", "message": f"Báo giá {order['name']} không còn bước duyệt đang chờ cho tài khoản của bạn."}
     return {"status": "OK", "order_id": order["id"], "name": order["name"],
-            "version": row.order_version, "company_id": row.company_id}
+            "version": row.order_version, "company_id": row.company_id,
+            "message_id": row.message_id}
 
 
-def _feedback_receipt_key(token: str) -> str:
-    return 'qfb_' + token
+def resolve_approver_pdf_context(request, ctx, user_id: int, scope: TelegramScope, *,
+                                 name: str | None = None,
+                                 reply_to_message_id: int | None = None) -> dict[str, Any]:
+    """Select a current approver PDF only from this person's private chat."""
+    sf = request.app.state.session_factory
+    with sf() as db:
+        completed = {item.pdf_token for item in db.query(QuoteApprovalDelivery).filter(
+            QuoteApprovalDelivery.token.like('qfb_%'),
+            QuoteApprovalDelivery.status == 'delivered',
+            QuoteApprovalDelivery.chat_id == scope.chat_id,
+            QuoteApprovalDelivery.binding_id == scope.telegram_binding_id,
+            QuoteApprovalDelivery.approver_user_id == ctx.user.odoo_uid,
+        ).all()} if getattr(ctx.user, 'odoo_uid', None) else set()
+        rows = db.query(QuotationPdfToken).filter_by(
+            role='approver', user_id=user_id, tenant=ctx.user.tenant,
+            database=ctx.user.database, chat_id=scope.chat_id,
+            telegram_binding_id=scope.telegram_binding_id,
+        ).filter(QuotationPdfToken.message_id.isnot(None)).order_by(
+            QuotationPdfToken.created_at.desc()).all()
+        active_tokens = {row.token for row in rows if row.active}
+        candidates = [(row.token, row.order_name, row.message_id, row.created_at)
+                      for row in rows if (row.active or row.token in completed)
+                      and time.time() - (row.created_at or 0) <= TOKEN_TTL_SECONDS]
+    if reply_to_message_id is not None:
+        candidates = [row for row in candidates if row[2] == reply_to_message_id]
+    if name:
+        candidates = [row for row in candidates if row[1].upper() == name.upper()]
+        current = [row for row in candidates if row[0] in active_tokens]
+        if current:
+            candidates = current
+    if not candidates:
+        return {'status': 'not_found', 'message':
+                'Chưa xác định được PDF duyệt trong phiên Telegram này. Hãy nêu mã báo giá hoặc trả lời đúng PDF duyệt hiện hành.'}
+    if not name and reply_to_message_id is None and len(candidates) > 1:
+        recent = [row for row in candidates if time.time() - row[3] <= 30 * 60]
+        if len(recent) == 1:
+            candidates = recent
+        else:
+            names = ', '.join(sorted({row[1] for row in candidates}))
+            return {'status': 'ambiguous', 'message':
+                    f'Bạn muốn góp ý báo giá nào? Hãy nêu mã hoặc trả lời PDF duyệt tương ứng: {names}.'}
+    if len(candidates) != 1:
+        return {'status': 'ambiguous', 'message':
+                'Có nhiều PDF duyệt phù hợp. Hãy trả lời trực tiếp đúng PDF cần góp ý.'}
+    token = candidates[0][0]
+    if token in completed:
+        with sf() as db:
+            row = db.get(QuotationPdfToken, token)
+        order = _read_order_for_token(ctx, row.order_id, row.company_id)
+        adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret, row.company_id)
+        state = adapter.inspect(order['id'])
+        valid = (order.get('state') == 'draft' and _order_version(order) == row.order_version
+                 and not state.get('requests') and state.get('status') not in ('approved', 'rejected')
+                 and any(rule.get('can_validate') is True for rule in state.get('rules') or []))
+        opened = ({'status': 'OK', 'order_id': order['id'], 'name': order['name'],
+                   'version': row.order_version, 'company_id': row.company_id,
+                   'message_id': row.message_id} if valid else
+                  {'status': 'stale', 'message': 'Lượt góp ý đã kết thúc hoặc báo giá đã đổi. Hãy chọn PDF hiện hành.'})
+    else:
+        opened = open_approval_pdf(request, ctx, user_id, scope, token)
+    return {'token': token, **opened} if opened.get('status') == 'OK' else opened
+
+
+def _feedback_receipt_key(token: str, feedback_id: str | None = None) -> str:
+    # Legacy button feedback used one receipt per PDF. Telegram text updates
+    # need one stable receipt per update so distinct sentences are retained.
+    return ('qfb_' + hashlib.sha256(f'{token}:{feedback_id}'.encode()).hexdigest()[:24]
+            if feedback_id else 'qfb_' + token)
+
+
+def _continue_feedback_thread(request, ctx, user_id, scope, token, feedback, feedback_id):
+    """Accept another message in a verified feedback round, without reopening approval."""
+    sf = request.app.state.session_factory
+    key = _feedback_receipt_key(token, feedback_id)
+    with sf() as db:
+        row = db.get(QuotationPdfToken, token)
+        first = db.query(QuoteApprovalDelivery).filter(
+            QuoteApprovalDelivery.pdf_token == token,
+            QuoteApprovalDelivery.token.like('qfb_%'),
+            QuoteApprovalDelivery.status.in_(('delivered', 'recorded')),
+        ).order_by(QuoteApprovalDelivery.created_at.asc()).first()
+        receipt = db.get(QuoteApprovalDelivery, key)
+        if (not row or row.role != 'approver' or row.user_id != user_id
+                or row.tenant != ctx.user.tenant or row.database != ctx.user.database
+                or row.chat_id != scope.chat_id
+                or row.telegram_binding_id != scope.telegram_binding_id
+                or not first or first.status not in ('delivered', 'recorded')
+                or first.approver_user_id != ctx.user.odoo_uid):
+            return {'status': 'stale', 'message': 'Phiên góp ý không còn hợp lệ. Hãy chọn báo giá hoặc PDF hiện hành.'}
+        if receipt and receipt.feedback_text != feedback:
+            return {'status': 'feedback_mismatch', 'message': 'Mã tin góp ý đã dùng cho nội dung khác.'}
+    order = _read_order_for_token(ctx, row.order_id, row.company_id)
+    if order.get('state') != 'draft' or _order_version(order) != row.order_version:
+        return {'status': 'stale', 'message': 'Báo giá đã thay đổi hoặc kết thúc lượt duyệt. Hãy chọn PDF hiện hành.'}
+    adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret, row.company_id)
+    state = adapter.inspect(order['id'])
+    if (state.get('status') in ('approved', 'rejected') or state.get('requests')
+            or any(entry.get('rule_id', [None])[0] == first.rule_id
+                   for entry in state.get('entries') or [])
+            or not any(rule.get('can_validate') is True
+                and rule.get('id') == first.rule_id for rule in state.get('rules') or [])):
+        return {'status': 'stale', 'message': 'Lượt duyệt đã đổi hoặc có yêu cầu mới. Hãy chọn PDF hiện hành.'}
+    if receipt:
+        if receipt.status == 'thread_posting':
+            note_id = _verified_feedback_note(adapter, receipt, order, ctx.user.name)
+            if note_id is None:
+                return {'status': 'in_progress', 'message': 'Chưa đối soát được ghi chú trước; không tự ghi lại.'}
+            with sf() as db:
+                db.query(QuoteApprovalDelivery).filter_by(token=key, status='thread_posting').update(
+                    {'status': 'recorded', 'odoo_entry_id': note_id})
+                db.commit()
+            with sf() as db:
+                receipt = db.get(QuoteApprovalDelivery, key)
+        return _deliver_recorded_feedback(request, ctx, row, receipt, order)
+    if not feedback.strip() or len(feedback) > 2000:
+        return {'status': 'error', 'message': 'Góp ý phải có nội dung và không quá 2000 ký tự.'}
+    receipt = QuoteApprovalDelivery(
+        token=key, pdf_token=token, rule_id=first.rule_id,
+        approver_user_id=ctx.user.odoo_uid, order_id=order['id'],
+        company_id=row.company_id, version=row.order_version,
+        chat_id=scope.chat_id, telegram_user_id=scope.telegram_user_id,
+        binding_id=scope.telegram_binding_id, status='thread_posting',
+        feedback_text=feedback, created_at=time.time())
+    try:
+        with sf() as db:
+            db.add(receipt)
+            db.commit()
+    except IntegrityError:
+        return {'status': 'in_progress', 'message': 'Tin góp ý đang được xử lý; không gửi trùng.'}
+    with sf() as db:
+        receipt = db.get(QuoteApprovalDelivery, key)
+    try:
+        adapter.call('sale.order', 'message_post', [[order['id']]],
+            body=_feedback_note_body(ctx.user.name, feedback), body_is_html=True,
+            message_type='comment', subtype_xmlid='mail.mt_note', partner_ids=[],
+            context={'mail_notify_force_send': False, 'mail_post_autofollow': False})
+    except OdooAccessError:
+        with sf() as db:
+            db.query(QuoteApprovalDelivery).filter_by(token=key, status='thread_posting').delete()
+            db.commit()
+        raise
+    note_id = _verified_feedback_note(adapter, receipt, order, ctx.user.name)
+    if note_id is None:
+        return {'status': 'in_progress', 'message': 'Chưa xác minh được ghi chú trên Odoo; không tự ghi lại.'}
+    with sf() as db:
+        db.query(QuoteApprovalDelivery).filter_by(token=key, status='thread_posting').update(
+            {'status': 'recorded', 'odoo_entry_id': note_id})
+        db.commit()
+    with sf() as db:
+        receipt = db.get(QuoteApprovalDelivery, key)
+    return _deliver_recorded_feedback(request, ctx, row, receipt, order)
 
 
 def _approval_receipt_key(token: str) -> str:
@@ -952,7 +1238,7 @@ def _approval_receipt_key(token: str) -> str:
 
 
 def _notify_sale_approval_result(request, row, result):
-    if result['status'] not in ('approved', 'confirm_error', 'confirm_unknown'):
+    if result['status'] not in ('approved', 'confirm_error', 'confirm_unknown', 'rejected'):
         return
     if not row.requester_user_id or not row.requester_chat_id or not row.requester_binding_id:
         return
@@ -967,13 +1253,15 @@ def _notify_sale_approval_result(request, row, result):
     if not linked:
         return
     from app.quotations.approval_sync import _mark_delivery, _reserve
-    marker = hashlib.sha256((('sale-confirmed:' if result['status'] == 'approved'
-                             else 'sale-confirm-error:') + row.token).encode()).hexdigest()[:24]
+    marker_type = ('sale-confirmed:' if result['status'] == 'approved' else
+                   'sale-rejected:' if result['status'] == 'rejected' else 'sale-confirm-error:')
+    marker = hashlib.sha256((marker_type + row.token).encode()).hexdigest()[:24]
     if not _reserve(sf, row, marker):
         return
     try:
         sent = TelegramClient(settings.TELEGRAM_BOT_TOKEN).send_message(
-            row.requester_chat_id, ('✅ ' if result['status'] == 'approved' else '⚠️ ') + result['message'])
+            row.requester_chat_id, ('✅ ' if result['status'] == 'approved' else
+                                    '❌ ' if result['status'] == 'rejected' else '⚠️ ') + result['message'])
         _mark_delivery(sf, marker, sent)
     except TelegramError as exc:
         if not isinstance(exc, TelegramDeliveryUnknownError):
@@ -1371,6 +1659,100 @@ def recover_unknown_feedback_delivery(request, ctx, *, order_id: int, operator: 
             'sale_name': sale_name, 'telegram_message_id': message_id, 'note_id': note_id}
 
 
+def _rejection_progress(request, ctx, row, receipt, adapter):
+    """Reconcile one Studio rejection without repeating set_approval."""
+    sf = request.app.state.session_factory
+    order = _read_order_for_token(ctx, row.order_id, row.company_id)
+    if order.get('state') != 'draft':
+        return {'status': 'stale', 'message':
+                f"Báo giá {row.order_name} không còn là bản nháp; cần đối soát quyết định trên Odoo."}
+    state = adapter.inspect(row.order_id)
+    own_entries = [entry for entry in state.get('entries') or []
+                   if entry.get('rule_id', [None])[0] == receipt.rule_id
+                   and entry.get('approved') is False
+                   and isinstance(entry.get('user_id'), (list, tuple))
+                   and entry['user_id'][0] == receipt.approver_user_id
+                   and type(entry.get('id')) is int]
+    if state.get('status') != 'rejected' or len(own_entries) != 1:
+        return {'status': 'reject_unknown', 'message':
+                f"Chưa xác minh được quyết định từ chối báo giá {row.order_name} trên Odoo; không gửi lại thao tác ghi."}
+    with sf() as db:
+        db.query(QuoteApprovalDelivery).filter_by(token=receipt.token).update({
+            'status': 'rejected', 'odoo_entry_id': own_entries[0]['id']})
+        db.query(QuotationPdfToken).filter_by(
+            role='approver', tenant=row.tenant, database=row.database,
+            order_id=row.order_id, active=1).update({'active': 0})
+        db.commit()
+    return {'status': 'rejected', 'message':
+            f"Đã từ chối lượt duyệt báo giá {row.order_name} trên Odoo. Báo giá vẫn là bản nháp; người tạo cần kiểm tra, sửa và chủ động gửi duyệt lại."}
+
+
+def reject_approval_pdf(request, ctx, user_id: int, scope: TelegramScope, *, token: str):
+    sf = request.app.state.session_factory
+    receipt_key = _approval_receipt_key(token)
+    with sf() as db:
+        receipt = db.get(QuoteApprovalDelivery, receipt_key)
+        saved = db.get(QuotationPdfToken, token)
+        if receipt:
+            if (not saved or saved.role != 'approver' or saved.user_id != user_id
+                    or saved.tenant != ctx.user.tenant or saved.database != ctx.user.database
+                    or saved.chat_id != scope.chat_id
+                    or saved.telegram_binding_id != scope.telegram_binding_id
+                    or receipt.approver_user_id != ctx.user.odoo_uid):
+                return {'status': 'stale', 'message': 'Nút duyệt không thuộc đúng người hoặc phiên Telegram.'}
+            if receipt.status not in ('rejecting', 'reject_unknown', 'rejected'):
+                return {'status': 'stale', 'message': 'Lượt duyệt này đã có quyết định khác.'}
+    if receipt:
+        adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret,
+                                    saved.company_id)
+        result = _rejection_progress(request, ctx, saved, receipt, adapter)
+        _notify_sale_approval_result(request, saved, result)
+        return result
+    row = _load_valid_token(sf, token=token, role='approver', user_id=user_id,
+                            tenant=ctx.user.tenant, database=ctx.user.database, scope=scope)
+    if not row:
+        return {'status': 'stale', 'message': 'Nút duyệt cũ hoặc không còn hiệu lực.'}
+    order = _read_order_for_token(ctx, row.order_id, row.company_id)
+    if order.get('state') != 'draft' or _order_version(order) != row.order_version:
+        return {'status': 'stale', 'message': 'PDF duyệt đã cũ hoặc báo giá không còn là bản nháp.'}
+    business = BusinessService(ctx)
+    business.company_id = row.company_id
+    from app.business.quotation_approval import require_review
+    try:
+        require_review(business, order)
+    except BusinessError as exc:
+        return {'status': 'stale', 'message': str(exc)}
+    adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret, row.company_id)
+    state = adapter.inspect(order['id'])
+    candidates = [rule for rule in state.get('rules') or []
+                  if rule.get('can_validate') is True
+                  and not any(entry.get('rule_id', [None])[0] == rule['id']
+                              for entry in state.get('entries') or [])]
+    if state.get('status') != 'pending' or len(candidates) != 1:
+        return {'status': 'stale', 'message': 'Không còn đúng một bước duyệt hiện hành có quyền từ chối.'}
+    receipt = QuoteApprovalDelivery(
+        token=receipt_key, pdf_token=token, rule_id=candidates[0]['id'],
+        approver_user_id=ctx.user.odoo_uid, order_id=order['id'],
+        company_id=row.company_id, version=row.order_version,
+        chat_id=scope.chat_id, telegram_user_id=scope.telegram_user_id,
+        binding_id=scope.telegram_binding_id, status='rejecting', created_at=time.time())
+    try:
+        with sf() as db:
+            db.add(receipt)
+            db.commit()
+    except IntegrityError:
+        return {'status': 'in_progress', 'message': 'Lượt duyệt đang được xử lý; chưa ghi quyết định thứ hai.'}
+    try:
+        adapter.decide(order['id'], candidates[0]['id'], False)
+    except OdooError as exc:
+        logger.warning('Studio rejection needs reconciliation order_id=%s cause=%s', order['id'], type(exc).__name__)
+    with sf() as db:
+        receipt = db.get(QuoteApprovalDelivery, receipt_key)
+    result = _rejection_progress(request, ctx, row, receipt, adapter)
+    _notify_sale_approval_result(request, row, result)
+    return result
+
+
 def decide_approval_pdf(
     request,
     ctx,
@@ -1379,16 +1761,30 @@ def decide_approval_pdf(
     *,
     token: str,
     feedback: str | None = None,
+    feedback_id: str | None = None,
+    reject: bool = False,
 ) -> dict[str, Any]:
+    if reject:
+        if feedback is not None:
+            return {'status': 'error', 'message': 'Không thể vừa từ chối duyệt vừa ghi góp ý trong một thao tác.'}
+        return reject_approval_pdf(request, ctx, user_id, scope, token=token)
     settings = request.app.state.settings
     sf = request.app.state.session_factory
+    if feedback is not None:
+        with sf() as db:
+            if db.get(QuoteApprovalDelivery, _approval_receipt_key(token)):
+                return {'status': 'stale', 'message': 'Lượt duyệt đã có quyết định; nút góp ý cũ không còn hiệu lực.'}
     if feedback is None:
         with sf() as db:
-            if db.get(QuoteApprovalDelivery, _feedback_receipt_key(token)):
+            if db.query(QuoteApprovalDelivery).filter(
+                    QuoteApprovalDelivery.pdf_token == token,
+                    QuoteApprovalDelivery.token.like('qfb_%')).first():
                 return {'status': 'stale', 'message':
                         'Vòng duyệt này đã nhận yêu cầu góp ý hoặc đang đối soát góp ý; nút phê duyệt cũ không còn hiệu lực.'}
             approval_receipt = db.get(QuoteApprovalDelivery, _approval_receipt_key(token))
             if approval_receipt:
+                if approval_receipt.status in ('rejecting', 'reject_unknown', 'rejected'):
+                    return {'status': 'stale', 'message': 'Lượt duyệt đã từ chối hoặc đang đối soát từ chối; không thể phê duyệt bằng nút cũ.'}
                 saved_row = db.get(QuotationPdfToken, token)
                 if (not saved_row or saved_row.role != 'approver' or saved_row.user_id != user_id
                         or saved_row.tenant != ctx.user.tenant or saved_row.database != ctx.user.database
@@ -1427,9 +1823,19 @@ def decide_approval_pdf(
             return result
     receipt = None
     if feedback is not None:
+        feedback_key = _feedback_receipt_key(token, feedback_id)
         with sf() as db:
-            receipt = db.get(QuoteApprovalDelivery, _feedback_receipt_key(token))
-            if receipt:
+            receipt = db.get(QuoteApprovalDelivery, feedback_key)
+            first_feedback = db.query(QuoteApprovalDelivery).filter(
+                QuoteApprovalDelivery.pdf_token == token,
+                QuoteApprovalDelivery.token.like('qfb_%'),
+                QuoteApprovalDelivery.status.in_(('delivered', 'recorded')),
+            ).order_by(QuoteApprovalDelivery.created_at.asc()).first()
+        if feedback_id and first_feedback and first_feedback.token != feedback_key:
+            return _continue_feedback_thread(
+                request, ctx, user_id, scope, token, feedback, feedback_id)
+        if receipt:
+            with sf() as db:
                 row = db.get(QuotationPdfToken, token)
                 if (not row or row.role != 'approver' or row.user_id != user_id
                         or row.tenant != ctx.user.tenant or row.database != ctx.user.database
@@ -1603,7 +2009,7 @@ def decide_approval_pdf(
         return {"status": "error", "message": "Góp ý quá dài (tối đa 2000 ký tự); hãy rút ngắn trước khi gửi."}
     clean_feedback = feedback
 
-    receipt_key = _feedback_receipt_key(token)
+    receipt_key = _feedback_receipt_key(token, feedback_id)
     receipt = QuoteApprovalDelivery(
         token=receipt_key, pdf_token=token, rule_id=rule_id,
         approver_user_id=ctx.user.odoo_uid, order_id=order['id'],

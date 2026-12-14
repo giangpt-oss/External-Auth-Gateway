@@ -145,7 +145,7 @@ class TelegramService:
             or chat_id != from_user["id"]
         ):
             return {"status": "ignored", "reason": "Non-private or bot message"}
-        if (re.fullmatch(r'/(?:quote_edit|quote_approve|quote_grant|quote_feedback)\s+[0-9a-f]{24}', text)
+        if (re.fullmatch(r'/(?:quote_edit|quote_approve|quote_grant|quote_feedback|quote_reject)\s+[0-9a-f]{24}', text)
                 and not _from_quote_callback):
             return {"status": "ignored", "reason": "Quotation action requires its PDF button"}
 
@@ -244,7 +244,7 @@ class TelegramService:
         legacy_quote_btn = re.fullmatch(r"(?:qe|qs|qa|qg|qr):[0-9a-f]{24}", data) if isinstance(data, str) else None
         opt_choice = data[4:].strip() if isinstance(data, str) and data.startswith("opt:") and len(data) > 4 else None
         quote_skip = re.fullmatch(r'qskip:([0-9a-f]{24})', data) if isinstance(data, str) else None
-        quote_btn = re.fullmatch(r"(qedit|qappr|qgrant|qfeed):([0-9a-f]{24})", data) if isinstance(data, str) else None
+        quote_btn = re.fullmatch(r"(qedit|qappr|qgrant|qfeed|qreject):([0-9a-f]{24})", data) if isinstance(data, str) else None
         purchase_btn = re.fullmatch(r"(pedit|pappr|pgrant|pfeed|prej):([0-9a-f]{24})", data) if isinstance(data, str) else None
         message = callback.get("message") or {}
         actor = callback.get("from") or {}
@@ -290,7 +290,7 @@ class TelegramService:
             from app.quotations.pdf_review import QuotationPdfToken
 
             kind, qtoken = quote_btn.groups()
-            expected_role = "approver" if kind in ("qgrant", "qfeed") else "sale"
+            expected_role = "approver" if kind in ("qgrant", "qfeed", "qreject") else "sale"
             with self.session_factory() as db:
                 row = db.get(QuotationPdfToken, qtoken)
                 connection = db.query(TelegramConnection).filter_by(
@@ -314,8 +314,9 @@ class TelegramService:
                 "qappr": "/quote_approve",
                 "qgrant": "/quote_grant",
                 "qfeed": "/quote_feedback",
+                "qreject": "/quote_reject",
             }
-            should_clear_keyboard = kind in ("qappr", "qgrant")
+            should_clear_keyboard = kind in ("qappr", "qgrant", "qreject")
             acknowledge()
             result = self.ingest_update({"update_id": update.get("update_id"), "message": {
                 "chat": chat, "from": actor, "text": f"{cmd_map[kind]} {qtoken}",
@@ -855,6 +856,13 @@ class TelegramService:
                 "text": text,
                 "received_at": datetime.now(UTC).isoformat(),
             }
+            source_message = update.get('message') or update.get('edited_message') or {}
+            replied = source_message.get('reply_to_message') or {}
+            if type(replied.get('message_id')) is int:
+                req_payload['reply_to_message_id'] = replied['message_id']
+            reply_to_text = (replied.get('text') or replied.get('caption') or '').strip()[:600]
+            if reply_to_text:
+                req_payload['reply_to_text'] = reply_to_text
 
             import httpx
 

@@ -153,7 +153,7 @@ def test_one_studio_step_sends_to_only_configured_candidate_once(monkeypatch):
     assert adapter.request.call_count == 1
     for call in send.call_args_list:
         buttons = call.kwargs['inline_keyboard'][0]
-        assert [button['text'] for button in buttons] == ['Phê duyệt', 'Yêu cầu chỉnh sửa']
+        assert [button['text'] for button in buttons] == ['Phê duyệt', 'Huỷ duyệt']
     with sf() as db:
         rows = db.query(QuotationPdfToken).filter_by(role='approver').all()
         assert len(rows) == 1

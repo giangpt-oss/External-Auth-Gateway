@@ -318,7 +318,7 @@ def test_odoo_web_created_pending_quotation_delivers_pdf_to_approver_once(monkey
     assert call_args[0][1] == "S00201.pdf"
     assert "S00201" in call_args[1]["caption"]
     assert call_args[1]["inline_keyboard"][0][0]["text"] == "Phê duyệt"
-    assert call_args[1]["inline_keyboard"][0][1]["text"] == "Yêu cầu chỉnh sửa"
+    assert call_args[1]["inline_keyboard"][0][1]["text"] == "Huỷ duyệt"
     with sf() as db:
         assert db.query(QuotationPdfToken).filter_by(role="approver", order_id=201, user_id=2, active=1).count() == 1
         assert db.query(QuotationPdfToken).filter_by(role="sale", order_id=201, user_id=1).count() == 1

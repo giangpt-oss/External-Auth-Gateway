@@ -208,3 +208,16 @@ class QuotationApproval:
             raise OdooAccessError('Báo giá chưa được gửi yêu cầu duyệt.')
         self.call('studio.approval.rule', 'set_approval', [[rule_id]], res_id=record_id, approved=approved)
         return self.inspect(record_id)
+
+    def revoke_own_rejection(self, record_id, rule_id, entry_id):
+        """Use Studio's own revoke action, under the original reviewer's identity."""
+        state = self.inspect(record_id)
+        matches = [entry for entry in state['entries']
+                   if entry.get('id') == entry_id
+                   and entry.get('rule_id', [None])[0] == rule_id
+                   and entry.get('user_id', [None])[0] == self.uid
+                   and entry.get('approved') is False]
+        if state['status'] != 'rejected' or len(matches) != 1:
+            raise OdooAccessError('Không xác minh được quyết định từ chối cần Thu hồi trên Studio.')
+        self.call('studio.approval.rule', 'delete_approval', [[rule_id]], res_id=record_id)
+        return self.inspect(record_id)

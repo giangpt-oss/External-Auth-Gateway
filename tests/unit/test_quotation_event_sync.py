@@ -325,7 +325,7 @@ def test_odoo_web_request_sends_one_pdf_to_current_reviewer_and_binds_creator(mo
     telegram.send_document.assert_called_once()
     assert telegram.send_document.call_args.args[0] == 202
     buttons = telegram.send_document.call_args.kwargs['inline_keyboard'][0]
-    assert [button['text'] for button in buttons] == ['Phê duyệt', 'Yêu cầu chỉnh sửa']
+    assert [button['text'] for button in buttons] == ['Phê duyệt', 'Huỷ duyệt']
     with sf() as db:
         reviewer = db.query(QuotationPdfToken).filter_by(role='approver', order_id=7).one()
         assert reviewer.requester_user_id == 1 and reviewer.requester_chat_id == 101
@@ -559,7 +559,7 @@ def test_direct_edit_invalidates_old_review_and_sends_new_sale_pdf(monkeypatch, 
     assert event_sync.poll_external_edits(request, ctx, sf, client) == 1
     assert client.send_document.call_count == 1
     keyboard = client.send_document.call_args.kwargs['inline_keyboard']
-    assert keyboard[0][1]['text'] == 'Xác nhận gửi duyệt'
+    assert [button['text'] for button in keyboard[0]] == ['Xác nhận gửi duyệt']
     with sf() as db:
         assert db.get(QuotationPdfToken, 'b'*24).active == 0
         notices = db.query(QuotationSyncNotice).all()
@@ -845,7 +845,7 @@ def test_manual_pdf_recovery_keeps_approval_button_without_odoo_write(monkeypatc
     result = pdf_review.retry_sale_pdf(request, ctx, 1, scope,
                                        order_id=7, company_id=3)
     assert result['status'] == 'sent'
-    assert client.send_document.call_args.kwargs['inline_keyboard'][0][1]['text'] == 'Xác nhận gửi duyệt'
+    assert [button['text'] for button in client.send_document.call_args.kwargs['inline_keyboard'][0]] == ['Xác nhận gửi duyệt']
     with sf() as db:
         marker = db.get(QuotationPdfToken, marker_key)
         assert marker.active == 0 and marker.message_id == 82

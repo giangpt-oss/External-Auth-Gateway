@@ -856,6 +856,8 @@ class TelegramAIWorker:
             req_payload["reply_to_text"] = reply_to_text
         if uploaded_files:
             req_payload["uploaded_files"] = uploaded_files
+        if type(reply_msg.get('message_id')) is int:
+            req_payload['reply_to_message_id'] = reply_msg['message_id']
 
         t_ai_start = time.time()
         try:

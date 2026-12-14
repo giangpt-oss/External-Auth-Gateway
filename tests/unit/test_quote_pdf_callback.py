@@ -73,7 +73,8 @@ def test_one_approver_can_select_two_different_quotations_without_mixup():
         db.commit()
     service = TelegramService(sf, Mock(), 'bot', 'secret', enable_ai_forwarding=True)
     for update_id, action, token, message_id in [
-        (910, 'qgrant', 'b' * 24, 51), (911, 'qfeed', 'c' * 24, 52)]:
+        (910, 'qgrant', 'b' * 24, 51), (911, 'qfeed', 'c' * 24, 52),
+        (912, 'qreject', 'c' * 24, 52)]:
         callback = {'update_id': update_id, 'callback_query': {'id': str(update_id),
             'data': action + ':' + token, 'from': {'id': 8},
             'message': {'message_id': message_id, 'chat': {'id': 8, 'type': 'private'}}}}
@@ -81,7 +82,8 @@ def test_one_approver_can_select_two_different_quotations_without_mixup():
     with sf() as db:
         texts = [json.loads(row.payload)['message']['text'] for row in
                  db.query(TelegramUpdate).order_by(TelegramUpdate.update_id).all()]
-    assert texts == ['/quote_grant ' + 'b' * 24, '/quote_feedback ' + 'c' * 24]
+    assert texts == ['/quote_grant ' + 'b' * 24, '/quote_feedback ' + 'c' * 24,
+                     '/quote_reject ' + 'c' * 24]
 
 
 def test_same_telegram_account_uses_separate_sale_and_approver_messages():

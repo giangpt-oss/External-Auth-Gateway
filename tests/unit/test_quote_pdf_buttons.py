@@ -69,16 +69,15 @@ def edit_environment(monkeypatch, before, after):
     return sf, request, ctx, scope, token, read, send, writes
 
 
-def test_each_pdf_has_own_record_version_and_both_buttons():
+def test_each_pdf_has_own_record_version_and_approval_button_only():
     sf = setup_db()
     ctx, scope = sale_context()
     order = {'id': 97, 'name': 'S00097', 'company_id': [3, 'Company'],
              'write_date': '2026-11-16 12:00:00'}
     token = sale_token(sf, scope, order)
     buttons = pdf_review.sale_pdf_keyboard(token, can_request_approval=True)[0]
-    assert [button['text'] for button in buttons] == ['Chỉnh sửa', 'Xác nhận gửi duyệt']
-    assert buttons[0]['callback_data'] == 'qedit:' + token
-    assert buttons[1]['callback_data'] == 'qappr:' + token
+    assert [button['text'] for button in buttons] == ['Xác nhận gửi duyệt']
+    assert buttons[0]['callback_data'] == 'qappr:' + token
     with sf() as db:
         row = db.get(QuotationPdfToken, token)
         assert row.order_id == 97 and row.order_version == '2026-11-16 12:00:00'
@@ -111,9 +110,11 @@ def test_edit_writes_only_selected_line_and_sends_new_pdf(monkeypatch):
         'company_id': [3, 'Company'], 'write_date': 'v1',
         'validity_date': '2026-12-20', 'payment_term_id': [19, '30 Days'],
         'order_line': [31, 32],
-        'lines': [{'id': 31, 'product_uom_qty': 2}, {'id': 32, 'product_uom_qty': 4}]}
+        'lines': [{'id': 31, 'product_uom_qty': 2, 'price_unit': 250000.0},
+                  {'id': 32, 'product_uom_qty': 4, 'price_unit': 50000.0}]}
     after = {**before, 'write_date': 'v2', 'lines': [
-        {'id': 31, 'product_uom_qty': 3}, {'id': 32, 'product_uom_qty': 4}]}
+        {'id': 31, 'product_uom_qty': 3, 'price_unit': 250000.0},
+        {'id': 32, 'product_uom_qty': 4, 'price_unit': 50000.0}]}
     sf, request, ctx, scope, token, read, send, writes = edit_environment(monkeypatch, before, after)
     result = pdf_review.edit_sale_pdf(request, ctx, 1, scope,
                                       token=token, line_id=31, quantity=3)
