@@ -13,13 +13,14 @@ from datetime import datetime, timedelta, timezone
 from threading import Event, Thread
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
 from app.business.models import QuotationApprovalReview
 from app.business.quotation_approval import commercial_snapshot
 from app.business.service import BusinessService
 from app.models import TelegramConnection, User
-from app.odoo.client import OdooError
+from app.odoo.client import OdooError, OdooNetworkError
 from app.quotations.approval import APPROVAL_METHOD, QuotationApproval
 from app.quotations.interaction import QuoteApprovalDelivery
 from app.quotations.pdf_review import (
@@ -123,15 +124,23 @@ def reconcile_once(settings, sf, *, telegram_client=None, context_factory=None):
             QuotationPdfToken.created_at.desc()).all()
         candidates = []
         seen = set()
+        confirmed_order_keys = {
+            (r.order_id, r.company_id)
+            for r in db.query(QuoteApprovalDelivery).filter_by(status="confirmed").all()
+        }
         for row in sale_rows:
             key = (row.tenant, row.database, row.order_id, row.company_id, row.user_id)
             if key in seen:
                 continue
             seen.add(key)
+            if (row.order_id, row.company_id) in confirmed_order_keys:
+                continue
             review = db.get(QuotationApprovalReview, _review_key(row))
             if review and review.verified and review.requester_id == row.user_id:
                 candidates.append({column.name: getattr(row, column.name)
                                    for column in QuotationPdfToken.__table__.columns})
+                if len(candidates) >= 10:
+                    break
 
     notified_user_orders: set[tuple[str, str, int, int]] = set()
     for values in candidates:
@@ -234,6 +243,15 @@ def reconcile_once(settings, sf, *, telegram_client=None, context_factory=None):
                         row.chat_id, row.telegram_binding_id, ctx.user.name,
                         telegram_client=client,
                     )
+        except HTTPException as exc:
+            logger.warning("Approval reconciliation aborted tick on order %s: HTTP %s",
+                           row.order_id, exc.status_code)
+            if exc.status_code in (429, 503):
+                return
+        except OdooNetworkError as exc:
+            logger.warning("Approval reconciliation paused on order %s: %s",
+                           row.order_id, type(exc).__name__)
+            return
         except Exception as exc:
             logger.warning("Approval reconciliation failed for order %s: %s",
                            row.order_id, type(exc).__name__)
@@ -252,6 +270,8 @@ def reconcile_once(settings, sf, *, telegram_client=None, context_factory=None):
             seen_appr.add(u_key)
             approver_candidates.append({column.name: getattr(row, column.name)
                                         for column in QuotationPdfToken.__table__.columns})
+            if len(approver_candidates) >= 10:
+                break
 
     for values in approver_candidates:
         row = SimpleNamespace(**values)
@@ -343,6 +363,15 @@ def reconcile_once(settings, sf, *, telegram_client=None, context_factory=None):
                         order_id=row.order_id, active=1,
                     ).update({"active": 0})
                     db.commit()
+        except HTTPException as exc:
+            logger.warning("Approver reconciliation aborted tick on order %s: HTTP %s",
+                           row.order_id, exc.status_code)
+            if exc.status_code in (429, 503):
+                return
+        except OdooNetworkError as exc:
+            logger.warning("Approver reconciliation paused on order %s: %s",
+                           row.order_id, type(exc).__name__)
+            return
         except Exception as exc:
             logger.warning("Approver reconciliation failed for order %s: %s",
                            row.order_id, type(exc).__name__)
@@ -585,7 +614,7 @@ class ApprovalSyncWorker:
         self.thread.join(timeout=5)
 
     def _run(self):
-        while not self.stop_event.wait(30):
+        while not self.stop_event.wait(60):
             reconcile_once(self.settings, self.sf)
             try:
                 reconcile_odoo_pending_approvals(self.settings, self.sf)

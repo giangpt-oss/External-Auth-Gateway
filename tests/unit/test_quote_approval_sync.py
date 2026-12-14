@@ -373,3 +373,71 @@ def test_manual_odoo_approval_notifies_approver_when_creator_has_no_telegram(mon
     )
     with sf() as db:
         assert db.get(QuotationPdfToken, "g" * 24).active == 0
+
+
+def test_decide_approval_pdf_timeout_returns_retry_button_and_recovers(monkeypatch):
+    import time
+    from app.odoo.client import OdooNetworkError
+
+    sf = sessionmaker(bind=create_engine("sqlite://"))
+    Base.metadata.create_all(sf.kw["bind"])
+    approver_token = "a1b2c3d4" * 3
+    with sf() as db:
+        db.add(User(id=2, tenant="tenant", database="db", odoo_uid=27, login="boss", name="Boss", active=True))
+        db.add(TelegramConnection(user_id=2, telegram_user_id=456, private_chat_id=456,
+                                  binding_id="b-boss", status="connected"))
+        db.add(QuotationPdfToken(
+            token=approver_token, role="approver", user_id=2, tenant="tenant", database="db",
+            chat_id=456, telegram_binding_id="b-boss", order_id=177, order_name="S00178",
+            company_id=1, order_version="v2:hash177", message_id=1670, active=1, created_at=time.time(),
+        ))
+        db.commit()
+
+    order = {"id": 177, "name": "S00178", "state": "draft", "company_id": [1, "Cty"], "write_date": "v2:hash177"}
+    adapter = Mock()
+    adapter.inspect.return_value = {
+        "status": "pending",
+        "rules": [{"id": 14, "can_validate": True}],
+        "entries": [],
+        "requests": [{"id": 181, "rule_id": [14, "Step 1"], "res_id": 177}],
+    }
+    adapter.decide.side_effect = OdooNetworkError("Network error during Odoo call: timed out")
+    monkeypatch.setattr(pdf_review, "_read_order_for_token", lambda *a, **k: order)
+    monkeypatch.setattr(pdf_review, "_order_version", lambda o: "v2:hash177")
+    monkeypatch.setattr(pdf_review, "QuotationApproval", lambda *a: adapter)
+    monkeypatch.setattr("app.business.quotation_approval.require_review", lambda *a: None)
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        settings=SimpleNamespace(TELEGRAM_BOT_TOKEN="tok"), session_factory=sf,
+    )))
+    ctx = SimpleNamespace(
+        user=SimpleNamespace(id=2, tenant="tenant", database="db", odoo_uid=27, name="Boss"),
+        service=SimpleNamespace(client=Mock()),
+        secret="sec",
+        default_company_id=1,
+        session_factory=sf,
+    )
+    scope = pdf_review.TelegramScope(telegram_user_id=456, chat_id=456, telegram_binding_id="b-boss")
+
+    first = pdf_review.decide_approval_pdf(request, ctx, 2, scope, token=approver_token)
+    assert first["status"] == "in_progress"
+    assert first["retry_button"] == {"text": "Kiểm tra & hoàn tất duyệt", "callback_data": f"qgrant:{approver_token}"}
+
+    # Simulate waiting >30s then clicking the retry button when Odoo succeeded cleanly on retry/reconcile.
+    with sf() as db:
+        db.query(QuoteApprovalDelivery).update({"created_at": 1.0})
+        db.commit()
+    adapter.decide.side_effect = None
+    adapter.decide.return_value = {
+        "status": "approved",
+        "rules": [{"id": 14, "can_validate": True}],
+        "entries": [{"id": 99, "rule_id": [14, "Step 1"], "approved": True, "user_id": [27, "Boss"]}],
+        "requests": [],
+    }
+    monkeypatch.setattr(pdf_review, "_approval_progress", lambda *a, **k: {
+        "status": "approved", "message": "Báo giá S00178 đã được phê duyệt và chuyển thành đơn bán hàng."
+    })
+    second = pdf_review.decide_approval_pdf(request, ctx, 2, scope, token=approver_token)
+    assert second["status"] == "approved"
+    with sf() as db:
+        assert db.get(QuotationPdfToken, approver_token).active == 0

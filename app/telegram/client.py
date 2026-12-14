@@ -214,6 +214,47 @@ class TelegramClient:
         except httpx.TransportError as e:
             raise TelegramDeliveryUnknownError(f"Network error connecting to Telegram: {e}") from e
 
+    def download_file(self, file_id: str, *, max_bytes: int = 10 * 1024 * 1024) -> tuple[bytes, str]:
+        """Fetch and download a Telegram document safely within size bounds."""
+        if not self.bot_token:
+            raise TelegramError("Telegram Bot Token is not configured")
+        if not isinstance(file_id, str) or not file_id.strip():
+            raise TelegramError("Missing Telegram file_id")
+        try:
+            meta_resp = httpx.get(
+                self._get_url("getFile"),
+                params={"file_id": file_id.strip()},
+                timeout=15.0,
+            )
+            meta_data = meta_resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise TelegramError(f"Could not inspect Telegram file: {exc}") from exc
+        if not isinstance(meta_data, dict) or not meta_data.get("ok"):
+            desc = meta_data.get("description") if isinstance(meta_data, dict) else "Unknown error"
+            raise TelegramError(f"Telegram getFile rejected: {desc}")
+        result = meta_data.get("result") or {}
+        file_path = str(result.get("file_path") or "").strip().lstrip("/")
+        if not file_path or ".." in file_path.split("/"):
+            raise TelegramError("Invalid Telegram file_path")
+        file_size = result.get("file_size")
+        if isinstance(file_size, int) and file_size > max_bytes:
+            raise TelegramError("Telegram file exceeds maximum allowed size")
+        file_url = f"{self.API_BASE}/file/bot{self.bot_token}/{file_path}"
+        try:
+            with httpx.stream("GET", file_url, timeout=30.0) as dl_resp:
+                if dl_resp.status_code != 200:
+                    raise TelegramError(f"Telegram file download failed ({dl_resp.status_code})")
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in dl_resp.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise TelegramError("Telegram file exceeds maximum allowed size")
+                    chunks.append(chunk)
+                return b"".join(chunks), file_path
+        except httpx.HTTPError as exc:
+            raise TelegramError(f"Network error downloading Telegram file: {exc}") from exc
+
     def answer_callback_query(self, callback_id: str, text: str | None = None) -> None:
         payload = {"callback_query_id": callback_id}
         if text:

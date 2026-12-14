@@ -1401,7 +1401,28 @@ def decide_approval_pdf(
         if approval_receipt:
             adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret,
                                         saved_row.company_id)
-            result = _approval_progress(request, ctx, saved_row, approval_receipt, adapter)
+            try:
+                result = _approval_progress(request, ctx, saved_row, approval_receipt, adapter)
+            except OdooError as exc:
+                return {
+                    'status': 'in_progress',
+                    'message': f'Chưa xác minh được quyết định duyệt trên Odoo: {exc}. Bấm nút bên dưới để kiểm tra lại và hoàn tất.',
+                    'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
+                }
+            if result.get('status') in ('approved', 'approved_pending'):
+                with sf() as db:
+                    db.query(QuotationPdfToken).filter_by(token=token).update({"active": 0})
+                    if result.get('status') == 'approved':
+                        db.query(QuotationPdfToken).filter_by(
+                            role="approver", tenant=ctx.user.tenant, database=ctx.user.database,
+                            order_id=saved_row.order_id, active=1,
+                        ).update({"active": 0})
+                    db.commit()
+            elif result.get('status') in ('in_progress', 'confirm_error', 'confirm_unknown'):
+                result = {
+                    **result,
+                    'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
+                }
             _notify_sale_approval_result(request, saved_row, result)
             return result
     receipt = None
@@ -1480,15 +1501,27 @@ def decide_approval_pdf(
                 db.add(receipt)
                 db.commit()
         except IntegrityError:
-            return {'status': 'in_progress', 'message': 'Quyết định duyệt đang được xử lý; hãy chờ kết quả.'}
+            return {
+                'status': 'in_progress',
+                'message': 'Quyết định duyệt đang được xử lý; hãy chờ kết quả hoặc bấm kiểm tra lại.',
+                'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
+            }
         try:
             result_state = adapter.decide(order["id"], rule_id, True)
         except OdooError as exc:
-            return {'status': 'in_progress', 'message':
-                    f'Chưa xác minh được quyết định duyệt trên Odoo: {exc}. Không duyệt lại tự động.'}
+            return {
+                'status': 'in_progress',
+                'message': f'Chưa xác minh được quyết định duyệt trên Odoo: {exc}. Không duyệt lại tự động — bấm nút bên dưới sau vài giây để kiểm tra & hoàn tất.',
+                'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
+            }
         with sf() as db:
             receipt = db.get(QuoteApprovalDelivery, receipt_key)
         decision_result = _approval_progress(request, ctx, row, receipt, adapter)
+        if decision_result.get('status') in ('in_progress', 'confirm_error', 'confirm_unknown'):
+            decision_result = {
+                **decision_result,
+                'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
+            }
         with sf() as db:
             db.query(QuotationPdfToken).filter_by(token=token).update({"active": 0})
             if result_state.get("status") == "approved":

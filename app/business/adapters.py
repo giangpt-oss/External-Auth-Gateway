@@ -7,6 +7,7 @@ from dataclasses import replace
 from html import escape
 
 from app.business.catalog import LOOKUPS, TARGET_MODELS
+from app.business.note_mentions import build_note_message_kwargs, prepare_note_mentions
 from app.business.service import BusinessError, Unsupported, identity, number, positive_id
 
 
@@ -303,12 +304,17 @@ def prepare(service, definition, payload, row):
         activity_target(service, payload, row) if row else None
         return {'preview': {'feedback': opts.get('feedback', '')}}
     if kind == 'note':
-        opts = options(payload, {'body'})
+        opts = options(payload, {'body', 'mention_ids', 'mention_queries', 'mention_partners'})
         if not opts.get('body'):
             return {'missing': ['options.body']}
         if not isinstance(opts['body'], str) or len(opts['body']) > 12000:
             raise BusinessError('Nội dung ghi chú không hợp lệ.')
-        return {'preview': {'body': opts['body'], 'notice': 'Ghi chú nội bộ; không gửi email cho khách hàng.'}}
+        prepare_note_mentions(service, opts)
+        preview = {'body': opts['body'], 'notice': 'Ghi chú nội bộ; không gửi email cho khách hàng.'}
+        if opts.get('mention_partners'):
+            preview['mentions'] = [p['name'] for p in opts['mention_partners']]
+            preview['notice'] = 'Ghi chú nội bộ sẽ lưu và thông báo cho người được tag trên Odoo; không gửi email cho khách hàng.'
+        return {'preview': preview}
     if kind == 'export':
         if any(name.startswith('x_') and any(token in name.lower() for token in ('approv', 'duyet', 'grant')) for name in service.schema(model)):
             raise Unsupported('Có phê duyệt tùy chỉnh trên chứng từ; chưa xác minh quyền xuất PDF qua API.')
@@ -470,7 +476,8 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
     elif kind == 'note':
         model = LOOKUPS[payload['target_kind']]
         result_id = payload['target_id']
-        message_id = ctx.call(model, 'message_post', [[result_id]], {'body': escape(opts['body']), 'message_type': 'comment', 'subtype_xmlid': 'mail.mt_note', 'partner_ids': [], 'context': {'mail_notify_force_send': False}})
+        kwargs = build_note_message_kwargs(opts, subtype_xmlid='mail.mt_note', include_autofollow=False, escape_plain=True)
+        message_id = ctx.call(model, 'message_post', [[result_id]], kwargs)
         checkpoint('note_posted', {'model': 'mail.message', 'id': message_id})
         message = service.record('mail.message', message_id, ['model', 'res_id', 'body'])
         return {'status': 'completed', 'action': definition.name, 'record': service.readback(model, result_id), 'message_id': message['id'], 'message': 'Đã thêm ghi chú nội bộ.'}

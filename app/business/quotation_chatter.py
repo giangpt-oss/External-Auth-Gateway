@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
 
+from app.business.note_mentions import build_note_message_kwargs, prepare_note_mentions
 from app.business.service import BusinessError, Unsupported
 from app.odoo.client import OdooError
 
@@ -43,7 +44,7 @@ def prepare(service, action, payload, row):
     opts = payload.setdefault('options', {})
     allowed = {
         'message': {'body', 'recipient', 'recipient_partner_id'},
-        'note': {'body'},
+        'note': {'body', 'mention_ids', 'mention_queries', 'mention_partners'},
         'activity': {'activity_type', 'summary', 'date_deadline', 'user_id', 'note', 'model_id', 'type_id'},
         'meeting': {'summary', 'start', 'stop', 'user_id', 'note', 'model_id', 'type_id', 'attendee_ids'},
     }
@@ -54,6 +55,11 @@ def prepare(service, action, payload, row):
             return {'missing': ['options.body']}
         _text(opts['body'], 'nội dung')
         preview = {'body': opts['body'], 'notice': 'Ghi chú sẽ được lưu trên báo giá.'}
+        if action == 'note':
+            prepare_note_mentions(service, opts)
+            if opts.get('mention_partners'):
+                preview['mentions'] = [p['name'] for p in opts['mention_partners']]
+                preview['notice'] = 'Ghi chú sẽ được lưu trên báo giá và thông báo cho người được tag trên Odoo.'
         if action == 'message':
             service.access('mail.message', 'create')
             if 'outgoing_email_to' not in service.schema('mail.message'):
@@ -157,9 +163,12 @@ def prepare(service, action, payload, row):
 def execute(service, action, payload, row, checkpoint):
     opts, ctx, order_id = payload['options'], service.ctx, row['id']
     if action in ('message', 'note'):
-        kwargs = {'body': opts['body'], 'message_type': 'comment', 'partner_ids': [],
-                  'subtype_xmlid': 'mail.mt_note' if action == 'note' else 'mail.mt_comment',
-                  'context': {'mail_notify_force_send': False, 'mail_post_autofollow': False}}
+        if action == 'note':
+            kwargs = build_note_message_kwargs(opts, subtype_xmlid='mail.mt_note', include_autofollow=True, escape_plain=False)
+        else:
+            kwargs = {'body': opts['body'], 'message_type': 'comment', 'partner_ids': [],
+                      'subtype_xmlid': 'mail.mt_comment',
+                      'context': {'mail_notify_force_send': False, 'mail_post_autofollow': False}}
         if action == 'message':
             kwargs.update(outgoing_email_to=opts['recipient'], notify_skip_followers=True)
         result_id = ctx.call('sale.order', 'message_post', [[order_id]], kwargs)

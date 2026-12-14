@@ -104,3 +104,27 @@ def test_partial_pricelist_query_reports_unique_visible_match(monkeypatch):
     result = service.lookup('pricelists', 'Thương mại', 3)
     assert result['unique_query_match'] is True
     assert result['items'][0]['id'] == 33
+
+
+def test_pricelist_lookup_falls_back_to_normalized_tokens(monkeypatch):
+    service = QuotationService.__new__(QuotationService)
+    monkeypatch.setattr(service, '_companies', lambda company_id: (3, [3]))
+    monkeypatch.setattr(service, '_schema', lambda model: {'id': {}, 'display_name': {}, 'name': {}})
+    catalog = [
+        {'id': 1, 'name': 'Mặc định', 'display_name': 'Mặc định (VND)'},
+        {'id': 2, 'name': 'Giá cho KH thương mại', 'display_name': 'Giá cho KH thương mại (VND)'},
+        {'id': 3, 'name': 'Giá cho KH bệnh viện', 'display_name': 'Giá cho KH bệnh viện (VND)'},
+    ]
+    monkeypatch.setattr(service, '_rpc', Mock(side_effect=[[], [], catalog]))
+    result = service.lookup('pricelists', 'Bảng giá KH thương mại', 3)
+    assert result['unique_query_match'] is True
+    assert [row['id'] for row in result['items']] == [2]
+
+    monkeypatch.setattr(service, '_rpc', Mock(side_effect=[[], [], catalog]))
+    alias = service.lookup('pricelists', 'Bảng giá cho khách hàng bệnh viện', 3)
+    assert alias['unique_query_match'] is True
+    assert [row['id'] for row in alias['items']] == [3]
+
+    monkeypatch.setattr(service, '_rpc', Mock(side_effect=[[], [], catalog]))
+    missing = service.lookup('pricelists', 'Bảng giá VIP đặc biệt', 3)
+    assert missing['items'] == []

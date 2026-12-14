@@ -131,10 +131,13 @@ class TelegramService:
         from_user = message.get("from", {})
         chat_id = chat.get("id")
         text = (message.get("text") or "").strip()
+        caption = (message.get("caption") or "").strip()
+        doc = message.get("document")
+        has_document = isinstance(doc, dict) and bool(doc.get("file_id"))
 
         if (
             not chat_id
-            or not text
+            or (not text and not caption and not has_document)
             or chat.get("type") != "private"
             or from_user.get("is_bot", False)
             or type(chat_id) is not int
@@ -354,8 +357,11 @@ class TelegramService:
         from_user = message.get("from", {})
         chat_id = chat.get("id")
         text = (message.get("text") or "").strip()
+        caption = (message.get("caption") or "").strip()
+        doc = message.get("document")
+        has_document = isinstance(doc, dict) and bool(doc.get("file_id"))
 
-        if not chat_id or not text:
+        if not chat_id or (not text and not caption and not has_document):
             return
 
         # We only accept commands from private chats with non-bots
@@ -364,6 +370,10 @@ class TelegramService:
 
         telegram_user_id = from_user.get("id")
         username = from_user.get("username")
+
+        if not text:
+            self._handle_ai_turn(update, chat_id, telegram_user_id, username, caption)
+            return
 
         # Normalize command (e.g. /crm@MyBot -> /crm)
         cmd_part = text.split()[0].lower()

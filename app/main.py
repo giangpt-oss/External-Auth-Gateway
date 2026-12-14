@@ -1,6 +1,9 @@
+import logging
 from contextlib import asynccontextmanager
 from threading import Lock
 from urllib.parse import urlsplit
+
+logger = logging.getLogger(__name__)
 
 from fastapi import Depends, FastAPI, status
 from fastapi.responses import JSONResponse
@@ -173,11 +176,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                         if not updates:
                                             poller_stop_event.wait(0.1)
                                 else:
+                                    logger.warning(
+                                        "DevTelegramPoller HTTP %s: %s",
+                                        resp.status_code,
+                                        resp.text[:300],
+                                    )
                                     poller_stop_event.wait(1.5)
                             except httpx.TimeoutException:
                                 # Normal long-polling cycle completed without new updates
                                 continue
-                            except Exception:
+                            except Exception as exc:
+                                logger.warning("DevTelegramPoller error: %s", exc)
                                 poller_stop_event.wait(1.0)
 
                 p_thread = threading.Thread(

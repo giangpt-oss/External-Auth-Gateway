@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import json
 import logging
@@ -6,6 +7,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 from cryptography.fernet import InvalidToken
@@ -22,6 +24,8 @@ from app.telegram.client import (
 )
 
 _logger = logging.getLogger(__name__)
+SUPPORTED_TELEGRAM_DOC_EXTS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt", ".md", ".json", ".log"}
+MAX_TELEGRAM_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 class TelegramAIWorker:
@@ -709,7 +713,8 @@ class TelegramAIWorker:
         from_user = message.get("from", {})
         chat_id = chat.get("id")
         telegram_user_id = from_user.get("id")
-        text_content = (message.get("text") or "").strip()
+        text_content = (message.get("text") or message.get("caption") or "").strip()
+        doc_payload = message.get("document") if isinstance(message.get("document"), dict) else None
 
         if not chat_id or not telegram_user_id:
             self._mark_failed(
@@ -780,6 +785,58 @@ class TelegramAIWorker:
                 )
                 return False
 
+        uploaded_files: list[dict[str, str]] = []
+        if doc_payload and doc_payload.get("file_id"):
+            raw_name = str(doc_payload.get("file_name") or "document").replace("\\", "/").split("/")[-1].strip() or "document"
+            ext = Path(raw_name).suffix.lower()
+            if ext not in SUPPORTED_TELEGRAM_DOC_EXTS:
+                self._mark_failed(
+                    update_db_id,
+                    f"Unsupported Telegram document extension: {ext}",
+                    claim_token=claim_token,
+                )
+                self._notify_error(
+                    chat_id,
+                    f"⚠️ Định dạng tệp `{raw_name}` chưa được hỗ trợ. Hiện hỗ trợ: PDF, Word (.docx), Excel (.xlsx/.xls), CSV, TXT, MD.",
+                )
+                return True
+            declared_size = doc_payload.get("file_size")
+            if isinstance(declared_size, int) and declared_size > MAX_TELEGRAM_UPLOAD_BYTES:
+                self._mark_failed(
+                    update_db_id,
+                    f"Telegram document exceeds size limit: {declared_size}",
+                    claim_token=claim_token,
+                )
+                self._notify_error(
+                    chat_id,
+                    f"⚠️ Tệp `{raw_name}` vượt quá giới hạn 10 MB nên chưa thể đọc tự động.",
+                )
+                return True
+            try:
+                file_bytes, _ = self.telegram_client.download_file(
+                    str(doc_payload["file_id"]),
+                    max_bytes=MAX_TELEGRAM_UPLOAD_BYTES,
+                )
+            except Exception as exc:
+                _logger.warning("Failed downloading Telegram document for update %s: %s", update_id, exc)
+                self._mark_failed(
+                    update_db_id,
+                    f"Document download failed: {type(exc).__name__}",
+                    claim_token=claim_token,
+                )
+                self._notify_error(
+                    chat_id,
+                    f"⚠️ Không thể tải tệp `{raw_name}` từ Telegram lúc này. Vui lòng thử gửi lại.",
+                )
+                return True
+            uploaded_files.append({
+                "filename": raw_name,
+                "mime_type": str(doc_payload.get("mime_type") or ""),
+                "content_base64": base64.b64encode(file_bytes).decode("ascii"),
+            })
+            if not text_content:
+                text_content = f"Đọc và tóm tắt nội dung tệp {raw_name}"
+
         # Allow the Agent to finish a PDF upload or a staged approval response.
         progress_msg_id = self._start_progress(update_db_id, claim_token, chat_id)
         ai_url = f"{self.settings.AI_AGENT_BASE_URL.rstrip('/')}/internal/v1/telegram/turn"
@@ -797,6 +854,8 @@ class TelegramAIWorker:
         }
         if reply_to_text:
             req_payload["reply_to_text"] = reply_to_text
+        if uploaded_files:
+            req_payload["uploaded_files"] = uploaded_files
 
         t_ai_start = time.time()
         try:

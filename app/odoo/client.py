@@ -94,7 +94,7 @@ class OdooExternalUserError(OdooAccessError):
 class TimeoutTransport(xmlrpc.client.SafeTransport):
     """XML-RPC transport with configurable timeout and TLS context."""
 
-    def __init__(self, timeout: int = 20, context: ssl.SSLContext | None = None):
+    def __init__(self, timeout: int = 35, context: ssl.SSLContext | None = None):
         super().__init__(context=context)
         self.timeout = timeout
 
@@ -105,7 +105,7 @@ class TimeoutTransport(xmlrpc.client.SafeTransport):
 
 
 class OdooClient:
-    def __init__(self, url: str, db: str, timeout: int = 20, max_xmlrpc_threads: int = 8):
+    def __init__(self, url: str, db: str, timeout: int = 35, max_xmlrpc_threads: int = 8):
         parsed = urlparse(url)
         if parsed.scheme and parsed.netloc:
             self.url = f"{parsed.scheme}://{parsed.netloc}"

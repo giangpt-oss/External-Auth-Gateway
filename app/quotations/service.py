@@ -37,6 +37,13 @@ LOOKUPS = {
 def _term_key(value: str) -> str:
     value = unicodedata.normalize('NFD', str(value or '').casefold().replace('đ', 'd'))
     return ' '.join(''.join(c if c.isalnum() else ' ' for c in value if unicodedata.category(c) != 'Mn').split())
+
+
+def _pricelist_tokens(value: str) -> list[str]:
+    norm = _term_key(re.sub(r'\s*\([A-Za-z]{3}\)\s*$', '', str(value or '')))
+    norm = re.sub(r'\bkhach hang\b', 'kh', norm)
+    stop = {'bang', 'gia', 'cho', 'ap', 'dung', 'muc', 'loai'}
+    return [tok for tok in norm.split() if tok not in stop]
 BASE_ORDER_FIELDS = {
     "partner_id", "partner_invoice_id", "partner_shipping_id", "company_id",
     "currency_id", "pricelist_id", "payment_term_id", "validity_date", "note",
@@ -519,6 +526,19 @@ class QuotationService:
             else:
                 sub_domain = domain + [('display_name', 'ilike', term)]
             rows = self._rpc(model, "search_read", [sub_domain], company_id, fields=fields, order="id asc", limit=max(1, min(int(limit), 20)))
+            if not rows and kind == 'pricelists':
+                q_tokens = set(_pricelist_tokens(query))
+                if q_tokens:
+                    catalog = self._rpc(model, "search_read", [domain], company_id, fields=fields, order="id asc", limit=50)
+                    matched = [
+                        row for row in (catalog or [])
+                        if q_tokens.issubset(
+                            set(_pricelist_tokens(row.get('display_name') or ''))
+                            | set(_pricelist_tokens(row.get('name') or ''))
+                        )
+                    ]
+                    if matched:
+                        rows = matched[:max(1, min(int(limit), 20))]
             if not rows and kind == 'payment_terms':
                 user_lang = getattr(self, "_user_lang", None)
                 for alt_lang in ('vi_VN', 'en_US'):
