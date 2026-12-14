@@ -288,7 +288,7 @@ def test_creation_only_sends_draft_pdf_to_sale_before_pdf_confirmation(monkeypat
     send.assert_called_once()
     assert send.call_args.args[0] == 7
     buttons = send.call_args.kwargs['inline_keyboard'][0]
-    assert [button['text'] for button in buttons] == ['Chỉnh sửa', 'Xác nhận gửi duyệt']
+    assert [button['text'] for button in buttons] == ['Xác nhận gửi duyệt']
     with sf() as db:
         assert db.query(QuotationPdfToken).filter_by(role='sale', message_id=44).count() == 1
         assert db.query(QuotationPdfToken).filter_by(role='approver').count() == 0

@@ -81,6 +81,28 @@ def test_wait_precedes_agent_result_and_duplicate_update_has_one_wait(monkeypatc
         assert json.loads(row.payload)['_progress_message_id'] == 901
 
 
+def test_reply_to_pdf_message_id_reaches_agent(monkeypatch):
+    _, _, service, worker = setup_queue()
+    service.ingest_update({'update_id': 520, 'message': {
+        'chat': {'id': 101, 'type': 'private'},
+        'from': {'id': 101, 'is_bot': False},
+        'text': 'Chỉnh đơn giá lên 1000000',
+        'reply_to_message': {'message_id': 701, 'caption': 'Báo giá S00179'},
+    }})
+    captured = []
+    class Response:
+        status_code = 200
+        def json(self):
+            return {'request_id': 'tg-520', 'messages': ['Đã sửa báo giá S00179.']}
+    def call_agent(*_args, **kwargs):
+        captured.append(kwargs['json'])
+        return Response()
+    monkeypatch.setattr('app.telegram.worker.httpx.post', call_agent)
+    assert worker.process_pending_once() == 1
+    assert captured[0]['reply_to_message_id'] == 701
+    assert captured[0]['reply_to_text'] == 'Báo giá S00179'
+
+
 def test_optional_callback_acknowledges_before_queue_and_stays_private():
     sf, telegram, service, _ = setup_queue()
     callback = {'update_id': 502, 'callback_query': {

@@ -797,6 +797,8 @@ class TelegramAIWorker:
         }
         if reply_to_text:
             req_payload["reply_to_text"] = reply_to_text
+        if type(reply_msg.get('message_id')) is int:
+            req_payload['reply_to_message_id'] = reply_msg['message_id']
 
         t_ai_start = time.time()
         try:

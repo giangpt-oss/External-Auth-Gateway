@@ -845,7 +845,8 @@ def poll_approval_decisions(sf, source_user, service, *, limit: int = 20) -> int
                         QuoteApprovalDelivery.status.in_((
                             'deciding', 'approved', 'approved_pending',
                             'confirming', 'confirmed', 'confirm_error',
-                            'confirm_unknown'))).first() is not None
+                            'confirm_unknown', 'rejecting', 'reject_unknown',
+                            'rejected'))).first() is not None
                 if not via_telegram:
                     headers = service._rpc('sale.order', 'search_read',
                                            [[('id', '=', order_id)]],
