@@ -336,7 +336,9 @@ class QuotationService:
         self.on_rpc_started = None
         self._schemas: dict[str, dict] = {}
         self._records: dict = {}
+        self._optional_records: dict = {}
         self._company_cache: dict = {}
+        self._write_access: dict[int, bool] = {}
         self._user_lang: str | None = None
         self._create_checked = False
 
@@ -417,9 +419,13 @@ class QuotationService:
             raise QuotationValidationError('Mục tùy chọn không được hỗ trợ.')
         label, kind, relation = OPTIONAL_FIELDS[field]
         spec = self._schema('sale.order').get(field) or {}
+        if company_id not in self._write_access:
+            self._write_access[company_id] = bool(
+                self._rpc('sale.order', 'check_access_rights', ['write', False], company_id)
+            )
         available = (spec.get('type') == kind and spec.get('relation') == relation
                      and not spec.get('readonly') and not spec.get('compute')
-                     and bool(self._rpc('sale.order', 'check_access_rights', ['write', False], company_id)))
+                     and self._write_access[company_id])
         return {'field': field, 'label': label, 'type': kind, 'relation': relation,
                 'available': bool(available), 'company_id': company_id,
                 'options': [{'value': item[0], 'label': item[1]}
@@ -468,13 +474,18 @@ class QuotationService:
                 'exact_match_unique': len(exact) == 1 and len(rows) == 1}
 
     def _optional_record(self, model: str, record_id: int, company_id: int) -> dict:
-        domain = self._optional_domain(model, company_id) + [('id', '=', _id(record_id, model))]
+        rec_id = _id(record_id, model)
+        cache_key = (model, rec_id, company_id)
+        if cache_key in self._optional_records:
+            return self._optional_records[cache_key]
+        domain = self._optional_domain(model, company_id) + [('id', '=', rec_id)]
         schema = self._schema(model)
         fields = [name for name in ('id', 'name', 'display_name') if name in schema or name == 'id']
         rows = self._rpc(model, 'search_read', [domain], company_id, fields=fields,
                          limit=1, context={'lang': 'vi_VN'})
         if not rows:
             raise OdooAccessError(f'Không đọc được bản ghi {model} trong công ty được phép.')
+        self._optional_records[cache_key] = rows[0]
         return rows[0]
 
     def optional_values(self, supplied: dict, company_id: int, existing: dict | None = None) -> dict:
