@@ -124,16 +124,28 @@ def reconcile_once(settings, sf, *, telegram_client=None, context_factory=None):
             QuotationPdfToken.created_at.desc()).all()
         candidates = []
         seen = set()
-        confirmed_order_keys = {
-            (r.order_id, r.company_id)
-            for r in db.query(QuoteApprovalDelivery).filter_by(status="confirmed").all()
+        sync_tokens = {
+            r[0] for r in db.query(QuotationPdfToken.token).filter_by(role="sync").all()
         }
+        finished_pdf_tokens = {
+            r[0] for r in db.query(QuoteApprovalDelivery.pdf_token).filter(
+                QuoteApprovalDelivery.status.in_(("confirmed", "rejected"))
+            ).all()
+        }
+        confirmed_order_keys = {
+            (t.tenant, t.database, t.order_id, t.company_id)
+            for t in db.query(QuotationPdfToken).filter(
+                QuotationPdfToken.token.in_(finished_pdf_tokens)
+            ).all()
+        } if finished_pdf_tokens else set()
         for row in sale_rows:
             key = (row.tenant, row.database, row.order_id, row.company_id, row.user_id)
             if key in seen:
                 continue
             seen.add(key)
-            if (row.order_id, row.company_id) in confirmed_order_keys:
+            if (row.tenant, row.database, row.order_id, row.company_id) in confirmed_order_keys:
+                continue
+            if _confirm_event_token(row) in sync_tokens:
                 continue
             review = db.get(QuotationApprovalReview, _review_key(row))
             if review and review.verified and review.requester_id == row.user_id:

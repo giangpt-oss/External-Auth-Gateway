@@ -105,6 +105,9 @@ def test_reply_to_pdf_message_id_reaches_agent(monkeypatch):
 
 def test_optional_callback_acknowledges_before_queue_and_stays_private():
     sf, telegram, service, _ = setup_queue()
+    from app.telegram.results import remember
+    remember(sf, 101, "bind-sale", "tg-499", {"message_id": 44},
+             {"inline_keyboard": [[{"callback_data": "qskip:" + "a" * 24}]]})
     callback = {'update_id': 502, 'callback_query': {
         'id': 'callback-1', 'data': 'qskip:' + 'a' * 24,
         'from': {'id': 101, 'is_bot': False},

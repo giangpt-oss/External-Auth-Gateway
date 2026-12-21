@@ -1928,14 +1928,15 @@ def decide_approval_pdf(
                 **decision_result,
                 'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
             }
-        with sf() as db:
-            db.query(QuotationPdfToken).filter_by(token=token).update({"active": 0})
-            if result_state.get("status") == "approved":
-                db.query(QuotationPdfToken).filter_by(
-                    role="approver", tenant=ctx.user.tenant, database=ctx.user.database,
-                    order_id=order["id"], active=1,
-                ).update({"active": 0})
-            db.commit()
+        elif decision_result.get('status') in ('approved', 'approved_pending'):
+            with sf() as db:
+                db.query(QuotationPdfToken).filter_by(token=token).update({"active": 0})
+                if result_state.get("status") == "approved":
+                    db.query(QuotationPdfToken).filter_by(
+                        role="approver", tenant=ctx.user.tenant, database=ctx.user.database,
+                        order_id=order["id"], active=1,
+                    ).update({"active": 0})
+                db.commit()
         next_stage_count = 0
         if decision_result['status'] == "approved_pending":
             refreshed = _read_order_for_token(ctx, order["id"], row.company_id)

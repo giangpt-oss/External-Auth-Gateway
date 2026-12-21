@@ -404,3 +404,535 @@ def test_token_decision_idempotency_conflict_and_timeout_unknown_result(purchase
     assert t2["status"] == "unknown_result"
     assert t2.get("operation_id") == f"purchase_token:{tok_to}"
     assert not c_timeout.set_approval_calls
+
+
+def test_p03_gateway_purchase_rfq_lifecycle_idempotency_stale_and_approval_states(purchase_env):
+    """P0.3: Gateway RFQ create/update/confirm readback, duplicate-click/timeout safety, stale mutation, and approval state separation."""
+    from unittest.mock import patch
+    from app.business.routes import execute_business_action, prepare as prepare_business
+    from app.business.schemas import PrepareRequest
+    from app.internal.actions import UserActionRequest
+
+    request, sf, _ = purchase_env
+
+    class FakePurchaseLifecycleClient:
+        def __init__(self, *, confirm_state="to approve", fail_create_network=False):
+            self.url = "https://odoo.example.com"
+            self.confirm_state = confirm_state
+            self.fail_create_network = fail_create_network
+            self.create_count = 0
+            self.calls = []
+            self.orders = {}
+            self.lines = {}
+            self.next_order_id = 70
+            self.next_line_id = 700
+            self.studio_spec = {"purchase.order": [], "all_rules": {}}
+            self.studio_requests = []
+            self.studio_entries = []
+
+        def studio_approval_spec(self, uid, secret, record_id, method, company_id, model="purchase.order"):
+            return self.studio_spec
+
+        def execute(self, uid, secret, model, method, args=None, kwargs=None):
+            args = args or []
+            kwargs = kwargs or {}
+            self.calls.append((model, method, args, kwargs))
+            if method in ("check_access_rights", "check_access_rule", "has_access"):
+                return True
+            if method == "default_get":
+                return {}
+            if method == "get_view":
+                return {"arch": "<form><button name='button_confirm' type='object'/><button name='button_approve' type='object'/></form>"}
+            if method == "fields_get":
+                if model == "purchase.order":
+                    return {
+                        "id": {"type": "integer"}, "name": {"type": "char"}, "state": {"type": "selection"},
+                        "partner_id": {"type": "many2one", "relation": "res.partner"},
+                        "currency_id": {"type": "many2one", "relation": "res.currency"},
+                        "company_id": {"type": "many2one", "relation": "res.company"},
+                        "date_planned": {"type": "datetime"},
+                        "order_line": {"type": "one2many", "relation": "purchase.order.line"},
+                        "amount_total": {"type": "monetary"}, "amount_tax": {"type": "monetary"},
+                        "write_date": {"type": "datetime"},
+                    }
+                if model == "purchase.order.line":
+                    return {
+                        "id": {"type": "integer"}, "order_id": {"type": "many2one"},
+                        "product_id": {"type": "many2one"}, "name": {"type": "char"},
+                        "product_qty": {"type": "float"}, "product_uom": {"type": "many2one"},
+                        "price_unit": {"type": "float"}, "taxes_id": {"type": "many2many"},
+                        "date_planned": {"type": "datetime"}, "write_date": {"type": "datetime"},
+                    }
+                return {
+                    "id": {"type": "integer"}, "name": {"type": "char"}, "display_name": {"type": "char"},
+                    "active": {"type": "boolean"}, "uom_id": {"type": "many2one"},
+                    "purchase_ok": {"type": "boolean"}, "sale_ok": {"type": "boolean"},
+                    "type_tax_use": {"type": "selection"}, "rounding": {"type": "float"},
+                    "write_date": {"type": "datetime"},
+                }
+            if model == "res.partner" and method in ("read", "search_read"):
+                return [{"id": 10, "name": "Công ty An Phát", "display_name": "Công ty An Phát", "active": True, "company_id": [1, "C1"], "write_date": "2026-12-01 00:00:00"}]
+            if model == "product.product" and method in ("read", "search_read"):
+                return [{"id": 20, "name": "Bàn làm việc", "display_name": "Bàn làm việc", "uom_id": [5, "Cái"], "purchase_ok": True, "sale_ok": True, "active": True, "write_date": "2026-12-01 00:00:00"}]
+            if model == "uom.uom" and method in ("read", "search_read"):
+                return [{"id": 5, "name": "Cái", "display_name": "Cái", "rounding": 0.01, "write_date": "2026-12-01 00:00:00"}]
+            if model == "res.currency" and method in ("read", "search_read"):
+                return [{"id": 23, "name": "VND", "display_name": "VND", "rounding": 1.0, "write_date": "2026-12-01 00:00:00"}]
+            if model == "purchase.order" and method == "onchange":
+                form = args[1]
+                out_lines = []
+                for cmd in form.get("order_line", []):
+                    v = dict(cmd[2])
+                    out_lines.append((0, 0, {
+                        "product_id": {"id": v["product_id"], "display_name": "Bàn làm việc"},
+                        "name": "Bàn làm việc",
+                        "product_qty": v["product_qty"],
+                        "product_uom": {"id": 5, "display_name": "Cái"},
+                        "price_unit": 500000.0,
+                        "taxes_id": [],
+                        "date_planned": v.get("date_planned") or "2026-12-30 02:30:00",
+                    }))
+                return {"value": {"currency_id": {"id": 23, "display_name": "VND"}, "order_line": out_lines}}
+            if model == "purchase.order" and method == "create":
+                self.create_count += 1
+                if self.fail_create_network:
+                    raise OdooNetworkError("Connection dropped after create")
+                vals = dict(args[0])
+                oid = self.next_order_id
+                self.next_order_id += 1
+                cmds = vals.pop("order_line", [])
+                self.orders[oid] = {
+                    "id": oid, "name": f"P000{oid}", "state": "draft",
+                    "partner_id": [vals["partner_id"], "Công ty An Phát"],
+                    "currency_id": [vals.get("currency_id", 23), "VND"],
+                    "company_id": [1, "C1"],
+                    "date_planned": "2026-12-30 02:30:00",
+                    "order_line": [],
+                    "amount_total": 0.0, "amount_tax": 0.0,
+                    "write_date": "2026-12-01 01:00:00",
+                }
+                self._apply_cmds(oid, cmds)
+                return oid
+            if model == "purchase.order" and method == "write":
+                oid = args[0][0]
+                vals = dict(args[1])
+                cmds = vals.pop("order_line", [])
+                self.orders[oid].update({k: v for k, v in vals.items() if k != "partner_id"})
+                self._apply_cmds(oid, cmds)
+                self.orders[oid]["write_date"] = "2026-12-01 02:00:00"
+                return True
+            if model == "purchase.order" and method == "button_confirm":
+                oid = args[0][0]
+                self.orders[oid]["state"] = self.confirm_state
+                return True
+            if model == "purchase.order" and method == "button_approve":
+                oid = args[0][0]
+                self.orders[oid]["state"] = "purchase"
+                return True
+            if model == "purchase.order" and method in ("read", "search_read"):
+                oid = args[0][0] if method == "read" else next(c[2] for c in args[0] if isinstance(c, tuple) and c[0] == "id")
+                return [dict(self.orders[oid])] if oid in self.orders else []
+            if model == "purchase.order.line" and method in ("read", "search_read"):
+                if method == "read":
+                    ids = args[0]
+                else:
+                    ids = []
+                    for c in args[0]:
+                        if isinstance(c, tuple) and c[0] == "id" and c[1] == "in":
+                            ids = c[2]
+                        elif isinstance(c, tuple) and c[0] == "id" and c[1] == "=":
+                            ids = [c[2]]
+                return [dict(self.lines[i]) for i in ids if i in self.lines]
+            return []
+
+        def _apply_cmds(self, oid, cmds):
+            order = self.orders[oid]
+            for cmd in cmds:
+                op = cmd[0]
+                if op == 0:
+                    lid = self.next_line_id
+                    self.next_line_id += 1
+                    v = dict(cmd[2])
+                    if "taxes_id" in v and isinstance(v["taxes_id"], list) and v["taxes_id"] and v["taxes_id"][0][0] == 6:
+                        v["taxes_id"] = list(v["taxes_id"][0][2])
+                    v["id"] = lid
+                    v["order_id"] = [oid, order["name"]]
+                    v["product_id"] = [v["product_id"], "Bàn làm việc"]
+                    v["product_uom"] = [v.get("product_uom", 5), "Cái"]
+                    v["write_date"] = "2026-12-01 01:00:00"
+                    self.lines[lid] = v
+                    order["order_line"].append(lid)
+                elif op == 1:
+                    lid = cmd[1]
+                    v = dict(cmd[2])
+                    if "taxes_id" in v and isinstance(v["taxes_id"], list) and v["taxes_id"] and v["taxes_id"][0][0] == 6:
+                        v["taxes_id"] = list(v["taxes_id"][0][2])
+                    if "product_id" in v:
+                        v["product_id"] = [v["product_id"], "Bàn làm việc"]
+                    if "product_uom" in v:
+                        v["product_uom"] = [v["product_uom"], "Cái"]
+                    v["write_date"] = "2026-12-01 02:00:00"
+                    self.lines[lid].update(v)
+                elif op == 2:
+                    lid = cmd[1]
+                    self.lines.pop(lid, None)
+                    if lid in order["order_line"]:
+                        order["order_line"].remove(lid)
+
+    client = FakePurchaseLifecycleClient(confirm_state="to approve")
+    ctx = FakePurchaseContext(client)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_auth_ctx(_req, _uid, _scope):
+        yield ctx
+
+    with patch("app.business.routes.authenticated_context", side_effect=fake_auth_ctx), \
+         patch("app.business.purchase_approval.send_requester_approval_prompt", return_value=None):
+        # 1. Prepare + execute RFQ with 2 lines of the SAME product (qty 2 and qty 5)
+        prep = prepare_business(
+            1,
+            PrepareRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                action="business.purchases.create",
+                payload={
+                    "company_id": 1,
+                    "values": {"partner_id": 10},
+                    "lines": [
+                        {"product_id": 20, "quantity": 2.0, "date_planned": "2026-12-30 02:30:00+00:00"},
+                        {"product_id": 20, "quantity": 5.0, "date_planned": "2026-12-30 02:30:00+00:00"},
+                    ],
+                },
+            ),
+            request,
+        )
+        assert prep["status"] == "ready"
+        prepared_id = prep["prepared_id"]
+
+        act_req = UserActionRequest(
+            telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+            operation_id="op_po_create_1", action="business.purchases.create",
+            arguments={"prepared_id": prepared_id},
+        )
+        res1 = execute_business_action(1, act_req, request)
+        assert res1["status"] == "completed"
+        rec = res1["result"]["record"]
+        assert rec["currency_id"] == [23, "VND"]
+        assert len(rec["lines"]) == 2
+        assert [ln["product_qty"] for ln in rec["lines"]] == [2.0, 5.0]
+        assert all(ln["product_uom"] == [5, "Cái"] for ln in rec["lines"])
+        assert all(ln["date_planned"] == "2026-12-30 02:30:00" for ln in rec["lines"])
+        assert client.create_count == 1
+
+        # 2. Duplicate click (same operation_id AND new operation_id reusing prepared_id) NEVER creates 2nd RFQ
+        res1_replay = execute_business_action(1, act_req, request)
+        assert res1_replay["status"] == "completed"
+        assert client.create_count == 1
+        with pytest.raises(HTTPException) as reuse_exc:
+            execute_business_action(
+                1,
+                UserActionRequest(
+                    telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                    operation_id="op_po_create_dup", action="business.purchases.create",
+                    arguments={"prepared_id": prepared_id},
+                ),
+                request,
+            )
+        assert reuse_exc.value.status_code == 409
+        assert client.create_count == 1
+
+        # 3. Network timeout during create -> UNKNOWN_RESULT and replay does NOT create 2nd RFQ
+        prep_to = prepare_business(
+            1,
+            PrepareRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                action="business.purchases.create",
+                payload={
+                    "company_id": 1,
+                    "values": {"partner_id": 10},
+                    "lines": [{"product_id": 20, "quantity": 3.0, "date_planned": "2026-12-30 02:30:00+00:00"}],
+                },
+            ),
+            request,
+        )
+        client.fail_create_network = True
+        to_req = UserActionRequest(
+            telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+            operation_id="op_po_create_timeout", action="business.purchases.create",
+            arguments={"prepared_id": prep_to["prepared_id"]},
+        )
+        res_to1 = execute_business_action(1, to_req, request)
+        assert res_to1["status"] == "UNKNOWN_RESULT"
+        assert client.create_count == 2
+        client.fail_create_network = False
+        res_to2 = execute_business_action(1, to_req, request)
+        assert res_to2["status"] == "UNKNOWN_RESULT"
+        assert client.create_count == 2
+
+        # 4. Edit ONE of the two same-product lines by line_id; mutating price/qty on Odoo after preview invalidates it
+        order_id = rec["id"]
+        line1_id, line2_id = rec["lines"][0]["id"], rec["lines"][1]["id"]
+        upd_prep = prepare_business(
+            1,
+            PrepareRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                action="business.purchases.update",
+                payload={
+                    "company_id": 1,
+                    "target_id": order_id,
+                    "lines": [{
+                        "id": line2_id, "product_id": 20, "quantity": 4.0,
+                        "price_unit": 500000.0, "price_confirmed": True,
+                        "tax_ids": [], "date_planned": "2026-12-30 02:30:00+00:00",
+                    }],
+                },
+            ),
+            request,
+        )
+        assert upd_prep["status"] == "ready"
+        # Mutate price on Odoo before execute -> stale conflict, no write!
+        client.lines[line2_id]["price_unit"] = 777000.0
+        res_stale = execute_business_action(
+            1,
+            UserActionRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                operation_id="op_po_upd_stale", action="business.purchases.update",
+                arguments={"prepared_id": upd_prep["prepared_id"]},
+            ),
+            request,
+        )
+        assert res_stale["status"] == "VERSION_CONFLICT"
+        assert client.lines[line2_id]["product_qty"] == 5.0
+
+        # Re-prepare after mutation and execute cleanly -> only line2 changes to qty=4, line1 stays qty=2
+        upd_prep2 = prepare_business(
+            1,
+            PrepareRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                action="business.purchases.update",
+                payload={
+                    "company_id": 1,
+                    "target_id": order_id,
+                    "lines": [{
+                        "id": line2_id, "product_id": 20, "quantity": 4.0,
+                        "price_unit": 777000.0, "price_confirmed": True,
+                        "tax_ids": [], "date_planned": "2026-12-30 02:30:00+00:00",
+                    }],
+                },
+            ),
+            request,
+        )
+        res_upd = execute_business_action(
+            1,
+            UserActionRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                operation_id="op_po_upd_ok", action="business.purchases.update",
+                arguments={"prepared_id": upd_prep2["prepared_id"]},
+            ),
+            request,
+        )
+        assert res_upd["status"] == "completed"
+        by_id = {ln["id"]: ln for ln in res_upd["result"]["record"]["lines"]}
+        assert by_id[line1_id]["product_qty"] == 2.0
+        assert by_id[line2_id]["product_qty"] == 4.0
+
+        # 5. Unapproved Studio rule blocks confirm (no self-approval or bypass)
+        client.studio_spec = _studio_spec(
+            order_id,
+            [{"id": 10, "method": "button_confirm", "action_id": False, "can_validate": False, "sequence": 10}],
+        )
+        blocked_conf = prepare_business(
+            1,
+            PrepareRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                action="business.purchases.confirm",
+                payload={"company_id": 1, "target_id": order_id},
+            ),
+            request,
+        )
+        assert blocked_conf["status"] == "PERMISSION_DENIED"
+        assert client.orders[order_id]["state"] == "draft"
+
+        # Once Studio approves (status='approved'), PO is still draft until confirm; confirm -> 'to approve' -> awaiting_approval
+        client.studio_spec = _studio_spec(
+            order_id,
+            [{"id": 10, "method": "button_confirm", "action_id": False, "can_validate": True, "sequence": 10}],
+            entries=[{"id": 101, "rule_id": [10, "L1"], "approved": True, "user_id": [20, "Manager"]}],
+        )
+        assert PurchaseStudioApproval(ctx, 1).inspect(order_id)["status"] == "approved"
+        assert client.orders[order_id]["state"] == "draft"
+
+        conf_prep = prepare_business(
+            1,
+            PrepareRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                action="business.purchases.confirm",
+                payload={"company_id": 1, "target_id": order_id},
+            ),
+            request,
+        )
+        assert conf_prep["status"] == "ready"
+        res_conf = execute_business_action(
+            1,
+            UserActionRequest(
+                telegram_user_id=100, chat_id=100, telegram_binding_id="bind-1",
+                operation_id="op_po_confirm_1", action="business.purchases.confirm",
+                arguments={"prepared_id": conf_prep["prepared_id"]},
+            ),
+            request,
+        )
+        assert res_conf["result"]["status"] == "awaiting_approval"
+        assert res_conf["result"]["record"]["state"] == "to approve"
+
+        # Verify ZERO stock receipt, ZERO invoice, ZERO auto button_approve
+        called_pairs = {(m, fn) for m, fn, _, _ in client.calls}
+        assert ("stock.picking", "button_validate") not in called_pairs
+        assert ("account.move", "create") not in called_pairs
+        assert ("purchase.order", "action_create_invoice") not in called_pairs
+        assert ("purchase.order", "button_approve") not in called_pairs
+
+
+def test_p03_multilevel_handoff_dispatches_next_level_and_reject_button(purchase_env, monkeypatch):
+    """P0.3: approver keyboard must include prej: reject button, and L1 approval must dispatch L2 buttons to L2 only."""
+    from app.business.purchase_approval import approver_po_keyboard
+    from app.models import TelegramConnection
+
+    request, sf, settings = purchase_env
+    settings.TELEGRAM_BOT_TOKEN = "fake-bot-token"
+
+    # 1. Keyboard must emit BOTH pgrant and prej
+    kb = approver_po_keyboard("a" * 24)
+    all_callbacks = [btn["callback_data"] for row in kb for btn in row]
+    assert f"pgrant:{'a' * 24}" in all_callbacks
+    assert f"prej:{'a' * 24}" in all_callbacks
+
+    # Seed Buyer (uid=10, chat=100), L1 Approver (uid=11, chat=101), L2 Approver (uid=12, chat=102)
+    with sf.begin() as db:
+        db.add(TelegramConnection(user_id=1, telegram_user_id=100, private_chat_id=100, binding_id="bind-buyer", status="connected"))
+        db.add(User(id=2, tenant="https://odoo.example.com", database="odoo_db", odoo_uid=11, login="l1", name="Approver L1"))
+        db.add(User(id=3, tenant="https://odoo.example.com", database="odoo_db", odoo_uid=12, login="l2", name="Approver L2"))
+        db.flush()
+        db.add(TelegramConnection(user_id=2, telegram_user_id=101, private_chat_id=101, binding_id="bind-l1", status="connected"))
+        db.add(TelegramConnection(user_id=3, telegram_user_id=102, private_chat_id=102, binding_id="bind-l2", status="connected"))
+
+    po, lines = _base_po()
+
+    class MultiUserStudioClient(FakePurchaseClient):
+        def studio_approval_spec(self, uid, secret, record_id, method, company_id, model="purchase.order"):
+            self.calls.append(("studio_approval_spec", model, record_id, method, company_id))
+            r1 = {"id": 10, "method": "button_confirm", "action_id": False, "sequence": 10, "approver_ids": [11], "can_validate": uid == 11}
+            r2 = {"id": 20, "method": "button_confirm", "action_id": False, "sequence": 20, "approver_ids": [12], "can_validate": uid == 12}
+            return _studio_spec(record_id, [r1, r2], entries=list(self.studio_entries))
+
+    client = MultiUserStudioClient(po_record=po, po_lines=lines)
+    sent_tg: list[dict] = []
+
+    class FakeTG:
+        def __init__(self, token):
+            self.token = token
+
+        def send_message(self, chat_id, text, inline_keyboard=None, **kwargs):
+            mid = len(sent_tg) + 1
+            sent_tg.append({"chat_id": chat_id, "text": text, "inline_keyboard": inline_keyboard, "message_id": mid})
+            return {"message_id": mid}
+
+        def send_document(self, chat_id, filename, data, caption="", inline_keyboard=None, **kwargs):
+            mid = len(sent_tg) + 1
+            sent_tg.append({"chat_id": chat_id, "caption": caption, "inline_keyboard": inline_keyboard, "message_id": mid})
+            return {"message_id": mid}
+
+    monkeypatch.setattr("app.business.purchase_approval.TelegramClient", FakeTG)
+    monkeypatch.setattr("app.business.purchase_approval.render_purchase_pdf", lambda ctx, rec: ("PO00050.pdf", b"%PDF-1.4"))
+
+    buyer_ctx = FakePurchaseContext(client, user_id=1, odoo_uid=10)
+    buyer_ctx.user.name = "Buyer"
+    l1_ctx = FakePurchaseContext(client, user_id=2, odoo_uid=11)
+    l1_ctx.user.name = "Approver L1"
+    l2_ctx = FakePurchaseContext(client, user_id=3, odoo_uid=12)
+    l2_ctx.user.name = "Approver L2"
+
+    buyer_scope = TelegramScope(telegram_user_id=100, chat_id=100, telegram_binding_id="bind-buyer")
+    l1_scope = TelegramScope(telegram_user_id=101, chat_id=101, telegram_binding_id="bind-l1")
+    l2_scope = TelegramScope(telegram_user_id=102, chat_id=102, telegram_binding_id="bind-l2")
+
+    req_tok = "a" * 24
+    with sf.begin() as db:
+        db.add(PurchaseApprovalToken(
+            token=req_tok, role="requester", user_id=1, tenant=buyer_ctx.user.tenant, database=buyer_ctx.user.database,
+            chat_id=100, telegram_binding_id="bind-buyer", order_id=50, order_name="PO00050",
+            company_id=1, active=1, created_at=time.time(),
+        ))
+        _save_review(db, buyer_ctx, token=req_tok, user_id=1, scope=buyer_scope, order_id=50, company_id=1)
+
+    # Submit approval -> ONLY L1 receives pgrant/prej buttons
+    sub_res = submit_purchase_approval(request, buyer_ctx, user_id=1, scope=buyer_scope, token=req_tok)
+    assert sub_res["status"] == "awaiting_approval"
+    l1_msgs = [m for m in sent_tg if m["chat_id"] == 101 and m.get("inline_keyboard")]
+    l2_msgs_before = [m for m in sent_tg if m["chat_id"] == 102 and m.get("inline_keyboard")]
+    assert len(l1_msgs) == 1
+    assert len(l2_msgs_before) == 0
+
+    l1_cbs = [btn["callback_data"] for row in l1_msgs[0]["inline_keyboard"] for btn in row]
+    l1_grant = next(cb.split(":", 1)[1] for cb in l1_cbs if cb.startswith("pgrant:"))
+    assert any(cb.startswith("prej:") for cb in l1_cbs)
+
+    # L1 approves -> only rule 10 decided, L2 now receives pgrant/prej buttons, buyer notified intermediate
+    d1 = decide_purchase_approval(request, l1_ctx, user_id=2, scope=l1_scope, token=l1_grant, decision="approve")
+    assert d1["status"] == "completed"
+    assert client.set_approval_calls == [(10, True)]
+    l2_msgs_after = [m for m in sent_tg if m["chat_id"] == 102 and m.get("inline_keyboard")]
+    assert len(l2_msgs_after) == 1, f"L2 never received next-level button! sent_tg={sent_tg}"
+    buyer_mid = [m for m in sent_tg if m["chat_id"] == 100]
+    assert buyer_mid and "chờ cấp duyệt tiếp theo" in buyer_mid[-1]["text"].lower()
+
+    l2_cbs = [btn["callback_data"] for row in l2_msgs_after[0]["inline_keyboard"] for btn in row]
+    l2_grant = next(cb.split(":", 1)[1] for cb in l2_cbs if cb.startswith("pgrant:"))
+    assert any(cb.startswith("prej:") for cb in l2_cbs)
+
+    # L2 approves -> rule 20 decided, Studio approved, PO still draft, ORIGINAL buyer notified final
+    d2 = decide_purchase_approval(request, l2_ctx, user_id=3, scope=l2_scope, token=l2_grant, decision="approve")
+    assert d2["status"] == "completed"
+    assert client.set_approval_calls == [(10, True), (20, True)]
+    assert client.po_record["state"] == "draft"
+    assert not any(c[1] == "button_confirm" for c in client.calls)
+    buyer_final = [m for m in sent_tg if m["chat_id"] == 100]
+    assert len(buyer_final) == 2
+    assert "đủ điều kiện" in buyer_final[-1]["text"].lower() or "đủ các cấp" in buyer_final[-1]["text"].lower()
+
+
+def test_odoo_client_write_never_auto_retries_on_remote_disconnect():
+    """Write RPCs must NEVER be silently retried by xmlrpc.client.Transport after server disconnect."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from app.odoo.client import OdooClient
+
+    hits = []
+
+    class DropHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            hits.append(self.path)
+            # Simulate server accepting and persisting the write, then dropping TCP before replying.
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), DropHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    client = OdooClient(f"http://127.0.0.1:{port}", "db", timeout=5)
+    try:
+        with pytest.raises(OdooNetworkError):
+            client.execute(10, "sec", "purchase.order", "create", [{"partner_id": 10}])
+        assert len(hits) == 1, f"Write RPC was retried! hits={hits}"
+    finally:
+        client.close()
+        srv.shutdown()
+        srv.server_close()

@@ -98,6 +98,7 @@ def test_calendar_update_conflict_on_412(tmp_path):
         db.add(g_conn)
         db.add(t_conn)
         db.commit()
+        account_id = g_conn.id
 
     test_client = TestClient(app)
     headers = {"Authorization": "Bearer agent_secret_patch_min_32_characters_12345"}
@@ -122,6 +123,7 @@ def test_calendar_update_conflict_on_412(tmp_path):
                 "chat_id": 123,
                 "telegram_binding_id": "bind_1",
                 "action": "calendar.update",
+                "google_account_id": account_id, "google_selection_version": 1,
                 "arguments": {
                     "event_id": "evt_123",
                     "title": "Tên mới",

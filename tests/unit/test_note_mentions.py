@@ -177,3 +177,30 @@ def test_adapters_note_with_mentions():
     assert post_call[3]['partner_ids'] == [42]
     assert post_call[3]['body_is_html'] is True
     assert 'data-oe-id="42"' in post_call[3]['body']
+
+
+def test_mention_query_accent_insensitive_fallback_and_fuzzy_anchor():
+    service = _FakeService(
+        users=[
+            {'id': 15, 'name': 'Trần Minh Trúc', 'login': 'tructm@example.com', 'partner_id': [150, 'Trần Minh Trúc']},
+        ],
+        partners={
+            150: {'id': 150, 'name': 'Trần Minh Trúc', 'display_name': 'Trần Minh Trúc', 'active': True},
+        },
+    )
+    payload = {
+        'options': {
+            'body': '@Trần Minh Trức hello',
+            'mention_queries': ['Trần Minh Trức'],
+        }
+    }
+
+    prepared = quotation_chatter.prepare(service, 'note', payload, {'id': 188})
+    assert prepared['preview']['mentions'] == ['Trần Minh Trúc']
+    assert payload['options']['mention_ids'] == [150]
+
+    kwargs = note_mentions.build_note_message_kwargs(payload['options'])
+    assert kwargs['partner_ids'] == [150]
+    assert kwargs['body'].count('o_mail_redirect') == 1
+    assert '@Trần Minh Trúc</a> hello' in kwargs['body']
+    assert 'Trức' not in kwargs['body']

@@ -149,6 +149,8 @@ ODOO_CATALOG: dict[str, OdooModelConfig] = {
         display_name="Đơn mua hàng",
         allowed_fields=[
             "id",
+            "company_id",
+            "write_date",
             "name",
             "partner_id",
             "date_order",

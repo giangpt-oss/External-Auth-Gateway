@@ -95,6 +95,38 @@ def _resolve_mention_query(service, query: str) -> int:
         names = ", ".join(m[1] for m in chosen[:5])
         raise BusinessError(f"Có nhiều người dùng khớp '{q}': {names}. Hãy nêu tên đầy đủ hơn.")
 
+    if q_plain:
+        all_users = service.ctx.call(
+            "res.users",
+            "search_read",
+            [[("active", "=", True), ("share", "=", False)]],
+            {"fields": ["id", "name", "login", "partner_id"], "limit": 200},
+        ) or []
+        folded_exact: list[tuple[int, str]] = []
+        folded_partial: list[tuple[int, str]] = []
+        q_tokens = [tok for tok in q_plain.split() if tok]
+        for u in all_users:
+            partner = u.get("partner_id")
+            pid = partner[0] if isinstance(partner, (list, tuple)) and partner else None
+            uname = str(u.get("name") or "").strip()
+            ulogin = _plain(str(u.get("login") or ""))
+            uplain = _plain(uname)
+            if not (isinstance(pid, int) and pid > 0 and uname):
+                continue
+            if uplain == q_plain or (ulogin and ulogin == q_plain):
+                folded_exact.append((pid, uname))
+            elif q_tokens and (
+                (len(q_tokens) >= 2 and all(tok in uplain.split() for tok in q_tokens))
+                or (len(q_plain) >= 3 and q_plain in uplain)
+            ):
+                folded_partial.append((pid, uname))
+        folded_chosen = folded_exact if folded_exact else folded_partial
+        if len(folded_chosen) == 1:
+            return folded_chosen[0][0]
+        if len(folded_chosen) > 1:
+            names = ", ".join(m[1] for m in folded_chosen[:5])
+            raise BusinessError(f"Có nhiều người dùng khớp '{q}': {names}. Hãy nêu tên đầy đủ hơn.")
+
     partners = service.ctx.call(
         "res.partner",
         "search_read",
@@ -206,6 +238,28 @@ def build_note_message_kwargs(
             rendered = pattern.sub(token, rendered)
             placeholders[token] = anchor
             used_pids.add(pid)
+        else:
+            pname_plain = _plain(pname)
+            pname_words = pname_plain.split()
+            if pname_words:
+                fuzzy_pat = re.compile(
+                    r"(?<!\S)@(" + r"\s+".join(r"[\wÀ-ỹ]+" for _ in pname_words) + r")(?![\wÀ-ỹ])",
+                    re.IGNORECASE,
+                )
+                matched_fuzzy = False
+
+                def _replace_fuzzy(m: re.Match[str], *, pname_plain=pname_plain, token=token) -> str:
+                    nonlocal matched_fuzzy
+                    if _plain(m.group(1)) == pname_plain:
+                        matched_fuzzy = True
+                        return token
+                    return m.group(0)
+
+                new_rendered = fuzzy_pat.sub(_replace_fuzzy, rendered)
+                if matched_fuzzy:
+                    rendered = new_rendered
+                    placeholders[token] = anchor
+                    used_pids.add(pid)
 
     safe_html = html.escape(rendered).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
     for token, anchor in placeholders.items():

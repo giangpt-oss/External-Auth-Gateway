@@ -66,9 +66,7 @@ def _receive(channel, sentinel):
     return channel.recv()
 
 
-def _exchange(channel, sentinel, mime, content, starting):
-    if starting:
-        _receive(channel, sentinel)
+def _exchange(channel, sentinel, mime, content):
     channel.send((mime, content))
     return _receive(channel, sentinel)
 
@@ -143,10 +141,8 @@ class ParsePool:
                 _, _, request = await self._queue.get()
                 if request.result.done():
                     continue
-                end = time.monotonic() + self._timeout
-                if request.deadline is not None:
-                    end = min(end, request.deadline)
                 try:
+                    end = None
                     starting = process is None
                     if starting:
                         start = asyncio.create_task(
@@ -157,8 +153,19 @@ class ParsePool:
                         except asyncio.CancelledError:
                             process, channel = await start
                             raise
+                        startup_limit = max(self._timeout, 15.0)
+                        if request.deadline is not None:
+                            startup_limit = min(startup_limit, max(0, request.deadline - time.monotonic()))
+                        io = asyncio.create_task(
+                            asyncio.to_thread(_receive, channel, process.sentinel),
+                        )
+                        await asyncio.wait_for(asyncio.shield(io), timeout=startup_limit)
+                        io = None
+                    end = time.monotonic() + self._timeout
+                    if request.deadline is not None:
+                        end = min(end, request.deadline)
                     io = asyncio.create_task(asyncio.to_thread(
-                        _exchange, channel, process.sentinel, request.mime, request.content, starting,
+                        _exchange, channel, process.sentinel, request.mime, request.content,
                     ))
                     code, chunks = await asyncio.wait_for(asyncio.shield(io),
                                                           timeout=max(0, end - time.monotonic()))
@@ -168,8 +175,13 @@ class ParsePool:
                     elif not request.result.done():
                         request.result.set_result(chunks)
                 except TimeoutError:
-                    if end == request.deadline:
+                    if process is None:
+                        self._fail(request, "PARSER_UNAVAILABLE", "Drive parser failed to start.")
+                        continue
+                    if request.deadline is not None and time.monotonic() >= request.deadline:
                         self._fail(request, "DEADLINE_EXCEEDED", "Drive request deadline expired.")
+                    elif end is None:
+                        self._fail(request, "PARSER_UNAVAILABLE", "Drive parser failed to start.")
                     else:
                         self._fail(request, "PARSE_TIMEOUT", "Drive file parser timed out.")
                     cleanup = asyncio.create_task(self._dispose(process, channel, io))

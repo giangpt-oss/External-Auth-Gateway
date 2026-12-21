@@ -112,7 +112,7 @@ class TelegramService:
             )
             db.commit()
 
-    def ingest_update(self, update: dict[str, Any], *, _from_quote_callback: bool = False) -> dict[str, Any]:
+    def ingest_update(self, update: dict[str, Any], *, _event: dict | None = None) -> dict[str, Any]:
         """Ingest update idempotently into telegram_updates queue.
         Gateway commands (/start, /help, /status, /crm) are processed immediately.
         Conversational AI turns are stored with status='pending' (or rejected if forwarding disabled).
@@ -134,10 +134,11 @@ class TelegramService:
         caption = (message.get("caption") or "").strip()
         doc = message.get("document")
         has_document = isinstance(doc, dict) and bool(doc.get("file_id"))
+        has_media = any(bool(message.get(k)) for k in ("photo", "video", "voice", "audio", "video_note"))
 
         if (
             not chat_id
-            or (not text and not caption and not has_document)
+            or (not text and not caption and not has_document and not has_media)
             or chat.get("type") != "private"
             or from_user.get("is_bot", False)
             or type(chat_id) is not int
@@ -145,9 +146,8 @@ class TelegramService:
             or chat_id != from_user["id"]
         ):
             return {"status": "ignored", "reason": "Non-private or bot message"}
-        if (re.fullmatch(r'/(?:quote_edit|quote_approve|quote_grant|quote_feedback|quote_reject)\s+[0-9a-f]{24}', text)
-                and not _from_quote_callback):
-            return {"status": "ignored", "reason": "Quotation action requires its PDF button"}
+        if not _event and re.match(r"^/(?:(?:quote|purchase)_(?:edit|approve|grant|feedback|reject|skip))\b", text or caption, re.I):
+            return {"status": "ignored", "reason": "Use the original button"}
 
         # Classify command BEFORE committing to queue
         telegram_user_id = from_user.get("id")
@@ -180,10 +180,12 @@ class TelegramService:
 
         from app.models import TelegramUpdate
 
-        stored_update = update
+        stored_update = {k: v for k, v in update.items() if not k.startswith("_")}
+        if _event:
+            stored_update["_verified_event"] = _event
         if base_cmd == "/verify":
             message_key = "message" if update.get("message") else "edited_message"
-            stored_update = {**update, message_key: {**message, "text": "/verify"}}
+            stored_update = {**stored_update, message_key: {**message, "text": "/verify"}}
         with self.session_factory() as db:
             try:
                 db_update = TelegramUpdate(
@@ -193,6 +195,13 @@ class TelegramService:
                     delivery_status="none",
                     attempts=0,
                 )
+                if _event and _event["command"] in ("confirm", "cancel", "option", "quote_skip"):
+                    from app.models import TelegramResult
+                    changed = db.query(TelegramResult).filter_by(chat_id=chat_id,
+                        message_id=_event["message_id"], binding_id=_event["binding_id"],
+                        claimed=None).update({"claimed": update_id})
+                    if not changed:
+                        return {"status": "ok", "duplicate": True}
                 db.add(db_update)
                 db.commit()
             except IntegrityError:
@@ -270,27 +279,43 @@ class TelegramService:
             if isinstance(callback_id, str) and callback_id:
                 self.telegram_client.answer_callback_query(callback_id, "Nút PDF cũ đã hết hiệu lực. Hãy gửi lại PDF mới.")
             return {"status": "ignored", "reason": "Superseded quotation PDF button"}
-        if choice and is_private_human:
-            command, confirmation_id = choice.groups()
+        source = None
+        if not is_private_human or type(message_id) is not int or not callback_id:
             acknowledge()
-            result = self.ingest_update({"update_id": update.get("update_id"), "message": {
-                "chat": chat, "from": actor, "text": f"/{command} {confirmation_id}",
-            }})
-        elif opt_choice and is_private_human:
+            return result
+        if choice or opt_choice or quote_skip or purchase_btn:
+            from app.telegram.results import resolve
+            source = resolve(self.session_factory, chat_id, message_id, data)
+            if not source or (opt_choice and source["target"].lstrip().startswith("/")):
+                self.telegram_client.answer_callback_query(callback_id, "Nút không còn hiệu lực. Hãy mở lại yêu cầu.")
+                return result
+
+        def enqueue(command, source):
             acknowledge()
-            result = self.ingest_update({"update_id": update.get("update_id"), "message": {
-                "chat": chat, "from": actor, "text": opt_choice,
-            }})
-        elif quote_skip and is_private_human:
-            acknowledge()
-            result = self.ingest_update({"update_id": update.get("update_id"), "message": {
-                "chat": chat, "from": actor, "text": '/quote_skip ' + quote_skip.group(1),
-            }})
+            event = dict(source, command=command, actor_id=actor["id"], chat_id=chat_id,
+                         message_id=message_id, event_id=str(callback_id))
+            text = source["target"] if command == "option" else f"/{command} {source['target']}"
+            return self.ingest_update({"update_id": update.get("update_id"), "message": {
+                "chat": chat, "from": actor, "text": text,
+            }}, _event=event)
+
+        if choice:
+            result = enqueue(choice.group(1), source)
+        elif opt_choice:
+            result = enqueue("option", source)
+        elif quote_skip:
+            result = enqueue("quote_skip", source)
         elif quote_btn and is_private_human:
             from app.quotations.pdf_review import QuotationPdfToken
+            from app.telegram.results import resolve
 
             kind, qtoken = quote_btn.groups()
             expected_role = "approver" if kind in ("qgrant", "qfeed", "qreject") else "sale"
+            retry_source = (
+                resolve(self.session_factory, chat_id, message_id, data)
+                if kind == "qgrant" and type(message_id) is int
+                else None
+            )
             with self.session_factory() as db:
                 row = db.get(QuotationPdfToken, qtoken)
                 connection = db.query(TelegramConnection).filter_by(
@@ -300,9 +325,20 @@ class TelegramService:
                     binding_id=row.telegram_binding_id,
                     status="connected",
                 ).first() if row else None
+                quote_binding = connection.binding_id if connection else None
+                msg_matches = bool(
+                    row and (
+                        row.message_id == message_id
+                        or (
+                            retry_source is not None
+                            and retry_source.get("binding_id") == row.telegram_binding_id
+                            and retry_source.get("target") == qtoken
+                        )
+                    )
+                )
                 valid = bool(
                     row and row.role == expected_role and row.active == 1
-                    and row.chat_id == chat_id and row.message_id == message_id
+                    and row.chat_id == chat_id and msg_matches
                     and type(message_id) is int and connection
                 )
             if not valid:
@@ -317,10 +353,9 @@ class TelegramService:
                 "qreject": "/quote_reject",
             }
             should_clear_keyboard = kind in ("qappr", "qgrant", "qreject")
-            acknowledge()
-            result = self.ingest_update({"update_id": update.get("update_id"), "message": {
-                "chat": chat, "from": actor, "text": f"{cmd_map[kind]} {qtoken}",
-            }}, _from_quote_callback=True)
+            import time
+            result = enqueue(cmd_map[kind][1:], dict(binding_id=quote_binding, target=qtoken,
+                source_request_id="quote-" + qtoken, expires_at=int(time.time()) + 300))
         elif purchase_btn and is_private_human:
             kind, ptoken = purchase_btn.groups()
             cmd_map = {
@@ -331,10 +366,7 @@ class TelegramService:
                 "prej": "/purchase_reject",
             }
             should_clear_keyboard = kind in ("pappr", "pgrant", "prej")
-            acknowledge()
-            result = self.ingest_update({"update_id": update.get("update_id"), "message": {
-                "chat": chat, "from": actor, "text": f"{cmd_map[kind]} {ptoken}",
-            }})
+            result = enqueue(cmd_map[kind][1:], source)
         acknowledge()
         if (
             should_clear_keyboard
@@ -860,6 +892,8 @@ class TelegramService:
             replied = source_message.get('reply_to_message') or {}
             if type(replied.get('message_id')) is int:
                 req_payload['reply_to_message_id'] = replied['message_id']
+            from app.telegram.results import attach_source
+            attach_source(self.session_factory, req_payload, update)
             reply_to_text = (replied.get('text') or replied.get('caption') or '').strip()[:600]
             if reply_to_text:
                 req_payload['reply_to_text'] = reply_to_text
@@ -945,19 +979,22 @@ class TelegramService:
         try:
             for index, chunk in enumerate(chunks):
                 self._verify_ai_recipient(user_id, telegram_user_id, chat_id, binding_id)
+                sent = None
                 if isinstance(chunk, str):
-                    self.telegram_client.send_message(chat_id, chunk, parse_mode="")
+                    sent = self.telegram_client.send_message(chat_id, chunk, parse_mode="")
                 elif chunk["type"] == "confirmation":
-                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
+                    sent = self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
                                                       confirmation_labels=chunk.get('confirmation_labels'))
                 elif chunk['type'] == 'inline':
-                    self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
+                    sent = self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
                 elif chunk['type'] == 'options':
-                    self.telegram_client.send_message(chat_id, chunk['text'], option_buttons=chunk['option_buttons'])
+                    sent = self.telegram_client.send_message(chat_id, chunk['text'], option_buttons=chunk['option_buttons'])
                 else:
                     self._send_ai_attachment(
                         user_id, telegram_user_id, chat_id, binding_id, chunk["artifact_id"]
                     )
+                from app.telegram.results import remember
+                remember(self.session_factory, chat_id, binding_id, f"tg-{update_id or telegram_user_id}", sent, chunk)
                 if update_id:
                     with self.session_factory() as db:
                         db.query(TelegramUpdate).filter_by(update_id=update_id).update(

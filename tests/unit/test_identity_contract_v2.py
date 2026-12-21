@@ -71,6 +71,7 @@ def test_resolve_identity_v2_success(tmp_path):
 def test_resolve_identity_v2_not_linked(tmp_path):
     db_path = tmp_path / "test_gw_v2_unlinked.db"
     settings = Settings(
+        _env_file=None,
         APP_ENV="test",
         DATABASE_URL=f"sqlite:///{db_path}",
         ENCRYPTION_KEY="test_encryption_key_for_unit_tests_32ch=",

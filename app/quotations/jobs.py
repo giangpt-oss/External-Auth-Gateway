@@ -9,9 +9,30 @@ from fastapi import HTTPException
 from sqlalchemy import Column, Float, Integer, String, Text
 
 from app.models import Base
-from app.quotations.service import QuotationService
+from app.odoo.client import OdooAccessError, OdooNetworkError, OdooRateLimitError
+from app.quotations.service import QuotationService, QuotationValidationError
 from app.reporting.context import authenticated_context
 from app.reporting.schemas import TelegramScope
+
+
+_PREPARE_NOTIFY_MESSAGES = {
+    'completed': 'Đã kiểm tra nháp báo giá. Bạn có thể mở lại nháp để xem kết quả.',
+    'failed': 'Chưa kiểm tra được nháp báo giá. Hãy mở lại nháp và thử kiểm tra lại.',
+}
+
+
+def _safe_prepare_error_message(exc: Exception) -> str:
+    if isinstance(exc, OdooAccessError):
+        return 'Tài khoản không có quyền kiểm tra báo giá này trên Odoo. Hãy kiểm tra quyền và thử kiểm tra lại.'
+    if isinstance(exc, OdooRateLimitError):
+        return 'Odoo đang giới hạn tần suất truy vấn. Hãy đợi giây lát rồi mở lại nháp và thử kiểm tra lại.'
+    if isinstance(exc, OdooNetworkError):
+        return 'Không thể kết nối tới Odoo để kiểm tra nháp báo giá. Hãy mở lại nháp và thử kiểm tra lại.'
+    if isinstance(exc, QuotationValidationError):
+        return 'Dữ liệu nháp báo giá chưa hợp lệ hoặc chưa đầy đủ. Hãy mở lại nháp và thử kiểm tra lại.'
+    if isinstance(exc, HTTPException):
+        return 'Phiên hoặc quyền kiểm tra báo giá đã thay đổi. Hãy mở lại nháp và thử kiểm tra lại.'
+    return 'Chưa kiểm tra được nháp báo giá. Hãy mở lại nháp và thử kiểm tra lại.'
 
 
 class QuotePreparationJob(Base):
@@ -35,22 +56,45 @@ def load_result(request, ctx, user_id, scope, job_id):
         job = db.query(QuotePreparationJob).filter_by(id=job_id, user_id=user_id).first()
         if not job or time.time() - job.created_at > 1800:
             raise HTTPException(404, 'Lượt kiểm tra không tồn tại hoặc đã quá 30 phút.')
-        if job.tenant != ctx.user.tenant or job.database != ctx.user.database or json.loads(job.scope_json) != scope.model_dump():
-            raise HTTPException(403, 'Lượt kiểm tra thuộc tài khoản/liên kết khác.')
-        result = json.loads(job.result_json) if job.result_json else None
+        raw_scope = job.scope_json
+        raw_result = job.result_json
+        job_tenant = job.tenant
+        job_database = job.database
         status = job.status
+    try:
+        stored_scope = TelegramScope.model_validate_json(raw_scope) if isinstance(raw_scope, str) else None
+    except (ValueError, TypeError):
+        stored_scope = None
+    if stored_scope is None:
+        raise HTTPException(403, 'Không thể xác minh phạm vi lượt kiểm tra báo giá.')
+    if job_tenant != ctx.user.tenant or job_database != ctx.user.database or stored_scope != scope:
+        raise HTTPException(403, 'Lượt kiểm tra thuộc tài khoản/liên kết khác.')
+    result = None
+    if raw_result is not None and raw_result != '':
+        try:
+            parsed = json.loads(raw_result)
+        except (ValueError, TypeError):
+            raise HTTPException(404, 'Dữ liệu kết quả kiểm tra báo giá không hợp lệ; vui lòng kiểm tra lại nháp.') from None
+        if not isinstance(parsed, dict):
+            raise HTTPException(404, 'Dữ liệu kết quả kiểm tra báo giá không hợp lệ; vui lòng kiểm tra lại nháp.')
+        result = parsed
     if result and result.get('metadata'):
+        metadata = result.get('metadata')
+        payload = result.get('payload')
+        if not isinstance(metadata, dict) or not isinstance(metadata.get('models'), dict) or not isinstance(payload, dict):
+            raise HTTPException(404, 'Dữ liệu kết quả kiểm tra báo giá không hợp lệ; vui lòng kiểm tra lại nháp.')
         service = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret)
         service._check_create()
-        company_id, _ = service._companies(result['payload'].get('company_id'))
-        for model, meta in result['metadata']['models'].items():
+        company_id, _ = service._companies(payload.get('company_id'))
+        for model, meta in metadata['models'].items():
+            if not isinstance(meta, dict) or not isinstance(meta.get('fields'), dict | list):
+                raise HTTPException(404, 'Dữ liệu kết quả kiểm tra báo giá không hợp lệ; vui lòng kiểm tra lại nháp.')
             if not set(meta['fields']).issubset(service._schema(model)):
                 raise HTTPException(403, 'Quyền đọc trường đã thay đổi; hãy sửa nháp và kiểm tra lại.')
-        payload = result['payload']
         if payload.get('partner_id'):
             service._record('res.partner', payload['partner_id'], company_id)
         for line in payload.get('lines', []):
-            if line.get('product_id'):
+            if isinstance(line, dict) and line.get('product_id'):
                 service._record('product.product', line['product_id'], company_id)
     return {'status': status, 'job_id': job_id, 'result': result}
 
@@ -86,6 +130,7 @@ class QuotePreparationWorker:
             self.stop_event.wait(1)
 
     def tick(self):
+        import logging
         now = time.time()
         with self.sf() as db:
             db.query(QuotePreparationJob).filter(QuotePreparationJob.status == 'running', QuotePreparationJob.lease_until < now).update({'status': 'queued', 'token': None}, synchronize_session=False)
@@ -93,12 +138,45 @@ class QuotePreparationWorker:
             if not job:
                 return
             job_id, user_id, tenant, database = job.id, job.user_id, job.tenant, job.database
-            scope = TelegramScope.model_validate_json(job.scope_json)
-            payload = json.loads(job.payload_json)
+            raw_scope, raw_payload = job.scope_json, job.payload_json
             token = secrets.token_hex(16)
             changed = db.query(QuotePreparationJob).filter_by(id=job_id, status='queued').update({'status': 'running', 'token': token, 'lease_until': now + 300})
             db.commit()
         if not changed:
+            return
+        try:
+            scope = TelegramScope.model_validate_json(raw_scope)
+        except Exception as exc:
+            logging.getLogger(__name__).warning('Quote preparation %s invalid scope: %s', job_id, type(exc).__name__)
+            result = {'status': 'error', 'message': 'Dữ liệu phạm vi kiểm tra báo giá không hợp lệ. Hãy mở lại nháp và thử kiểm tra lại.'}
+            with self.sf() as db:
+                db.query(QuotePreparationJob).filter_by(id=job_id, token=token, status='running').update({
+                    'status': 'failed',
+                    'result_json': json.dumps(result, ensure_ascii=False),
+                    'lease_until': 0,
+                    'notified': 'blocked',
+                })
+                db.commit()
+            return
+        try:
+            payload = json.loads(raw_payload)
+            if not isinstance(payload, dict):
+                raise ValueError('payload must be a JSON object')
+        except Exception as exc:
+            logging.getLogger(__name__).warning('Quote preparation %s invalid payload: %s', job_id, type(exc).__name__)
+            result = {'status': 'error', 'message': 'Dữ liệu nháp báo giá không hợp lệ. Hãy mở lại nháp và thử kiểm tra lại.'}
+            with self.sf() as db:
+                changed = db.query(QuotePreparationJob).filter_by(id=job_id, token=token, status='running').update({
+                    'status': 'failed',
+                    'result_json': json.dumps(result, ensure_ascii=False),
+                    'lease_until': 0,
+                })
+                db.commit()
+            if changed and self.settings.TELEGRAM_BOT_TOKEN:
+                try:
+                    self.notify(job_id, user_id, scope)
+                except Exception as nexc:
+                    logging.getLogger(__name__).warning('Quote preparation notify failed: %s', type(nexc).__name__)
             return
         try:
             with authenticated_context(self.request, user_id, scope) as ctx:
@@ -108,29 +186,59 @@ class QuotePreparationWorker:
                 result.pop('values', None)
             status = 'completed'
         except Exception as exc:
-            result = {'status': 'error', 'message': str(exc)}
+            logging.getLogger(__name__).warning('Quote preparation %s failed: %s', job_id, type(exc).__name__)
+            result = {'status': 'error', 'message': _safe_prepare_error_message(exc)}
             status = 'failed'
         with self.sf() as db:
             changed = db.query(QuotePreparationJob).filter_by(id=job_id, token=token, status='running').update({'status': status, 'result_json': json.dumps(result, ensure_ascii=False), 'lease_until': 0})
             db.commit()
         if changed and self.settings.TELEGRAM_BOT_TOKEN:
-            self.notify(job_id, user_id, scope)
+            try:
+                self.notify(job_id, user_id, scope)
+            except Exception as nexc:
+                logging.getLogger(__name__).warning('Quote preparation notify failed: %s', type(nexc).__name__)
 
     def notify(self, job_id, user_id, scope):
         # At most one notification attempt. An ambiguous send is never replayed.
-        with authenticated_context(self.request, user_id, scope):
+        with authenticated_context(self.request, user_id, scope) as ctx:
             with self.sf() as db:
-                changed = db.query(QuotePreparationJob).filter_by(id=job_id, notified='pending').update({'notified': 'sending'})
+                job = db.query(QuotePreparationJob).filter_by(id=job_id, user_id=user_id).first()
+                if not job or job.notified != 'pending':
+                    return
+                try:
+                    stored_scope = json.loads(job.scope_json)
+                except Exception:
+                    stored_scope = None
+                if (
+                    job.tenant != ctx.user.tenant
+                    or job.database != ctx.user.database
+                    or stored_scope != scope.model_dump()
+                ):
+                    db.query(QuotePreparationJob).filter_by(
+                        id=job_id, user_id=user_id, notified='pending',
+                    ).update({'notified': 'blocked'})
+                    db.commit()
+                    return
+                job_status = job.status
+                if job_status not in _PREPARE_NOTIFY_MESSAGES:
+                    return
+                changed = db.query(QuotePreparationJob).filter_by(
+                    id=job_id, user_id=user_id, notified='pending',
+                ).update({'notified': 'sending'})
                 db.commit()
             if not changed:
                 return
             from app.telegram.client import TelegramClient
             try:
-                TelegramClient(self.settings.TELEGRAM_BOT_TOKEN).send_message(scope.chat_id,
-                    'Đã kiểm tra xong nháp báo giá. Bạn có thể mở lại nháp để xem thông tin hiện tại.')
+                TelegramClient(self.settings.TELEGRAM_BOT_TOKEN).send_message(
+                    scope.chat_id,
+                    _PREPARE_NOTIFY_MESSAGES[job_status],
+                )
                 state = 'delivered'
             except Exception:
                 state = 'unknown'
             with self.sf() as db:
-                db.query(QuotePreparationJob).filter_by(id=job_id, notified='sending').update({'notified': state})
+                db.query(QuotePreparationJob).filter_by(
+                    id=job_id, user_id=user_id, notified='sending',
+                ).update({'notified': state})
                 db.commit()

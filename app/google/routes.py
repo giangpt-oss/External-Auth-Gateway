@@ -9,7 +9,7 @@ from app.auth.service import AuthenticatedUser, AuthService
 from app.config import Settings
 from app.google.account_resolver import GoogleAccountResolver
 from app.google.account_selection import AccountSelectionManager, SwitchLockError
-from app.google.oauth import GoogleOAuthError, GoogleOAuthService
+from app.google.oauth import GoogleAccountNotFoundError, GoogleOAuthError, GoogleOAuthService
 from app.models import LinkToken, Session
 from app.security import generate_secure_token, hash_token
 from app.workspace.activity_tracker import WorkspaceActivityTracker
@@ -90,7 +90,7 @@ def google_oauth_callback(
     auth_service: AuthService = Depends(get_auth_service),
 ):
     if error:
-        return RedirectResponse(url=f"/?error=google_{error}", status_code=303)
+        return RedirectResponse(url="/?" + urlencode({"error": f"google_{error}"}), status_code=303)
 
     if not code or not state:
         return RedirectResponse(url="/?error=missing_oauth_params", status_code=303)
@@ -158,7 +158,7 @@ def google_oauth_callback(
 
         return resp
     except GoogleOAuthError as e:
-        return RedirectResponse(url=f"/?error={str(e)}", status_code=303)
+        return RedirectResponse(url="/?" + urlencode({"error": str(e)}), status_code=303)
 
 
 @router.get("/connections/google/accounts")
@@ -306,6 +306,13 @@ def disconnect_google_account(
 ):
     try:
         google_service.disconnect(user_id=current_user.id, google_account_id=account_id)
+    except GoogleAccountNotFoundError as exc:
+        if _wants_html(request):
+            return RedirectResponse(url="/?" + urlencode({"error": str(exc)}), status_code=303)
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "NOT_FOUND", "message": str(exc)},
+        ) from exc
     except GoogleOAuthError as exc:
         if _wants_html(request):
             return RedirectResponse(url="/?error=disconnect_blocked", status_code=303)
@@ -328,6 +335,13 @@ def delete_google_account(
 ):
     try:
         google_service.delete(user_id=current_user.id, google_account_id=account_id)
+    except GoogleAccountNotFoundError as exc:
+        if _wants_html(request):
+            return RedirectResponse(url="/?" + urlencode({"error": str(exc)}), status_code=303)
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "NOT_FOUND", "message": str(exc)},
+        ) from exc
     except GoogleOAuthError as exc:
         if _wants_html(request):
             return RedirectResponse(url="/?error=delete_blocked", status_code=303)

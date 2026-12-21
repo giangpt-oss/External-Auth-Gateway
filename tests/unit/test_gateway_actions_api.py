@@ -75,6 +75,7 @@ def test_action_rejects_mismatched_binding(test_app_and_user):
             "telegram_user_id": 777,
             "chat_id": 777,
             "telegram_binding_id": "tg_bind_OUTDATED_999",
+            "google_account_id": 1, "google_selection_version": 1,
             "action": "gmail.send",
             "arguments": {"to": ["test@example.com"], "subject": "Test", "body_text": "Hello"},
         },
@@ -137,6 +138,7 @@ def test_action_calendar_create_success(test_app_and_user):
                 "telegram_user_id": 777,
                 "chat_id": 777,
                 "telegram_binding_id": "tg_bind_valid_123",
+                "google_account_id": 1, "google_selection_version": 1,
                 "action": "calendar.create",
                 "arguments": {
                     "summary": "Họp tuần",
@@ -164,6 +166,7 @@ def test_action_gmail_send_success(test_app_and_user):
                 "telegram_user_id": 777,
                 "chat_id": 777,
                 "telegram_binding_id": "tg_bind_valid_123",
+                "google_account_id": 1, "google_selection_version": 1,
                 "action": "gmail.send",
                 "arguments": {
                     "to": ["customer@example.com"],
