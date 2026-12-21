@@ -138,7 +138,8 @@ def test_telegram_ai_forwarding_success(temp_db_path, fernet_key):
             assert req_body["gateway_user_id"] == user_id
 
             # Verify messages sent to Telegram
-            assert mock_send.call_count == 2
+            # One early progress message, followed by the two result chunks.
+            assert mock_send.call_count == 3
 
     # Verify update status in DB
     with app.state.session_factory() as db:

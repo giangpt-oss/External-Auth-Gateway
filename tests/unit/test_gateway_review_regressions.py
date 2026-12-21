@@ -62,6 +62,7 @@ def test_unconfirmed_telegram_send_is_unknown(payload):
 
 def test_option_buttons_are_delivered_as_messages():
     telegram = Mock()
+    telegram.send_message.return_value = {'message_id': 456}
     worker = TelegramAIWorker(Settings(APP_ENV="test"), Mock(), telegram)
     worker._verify_recipient = Mock(return_value=(True, None))
     worker._save_delivery_chunks = Mock(return_value=True)
@@ -69,6 +70,7 @@ def test_option_buttons_are_delivered_as_messages():
     worker._update_chunk_progress = Mock(return_value=True)
     worker._mark_delivered = Mock()
     worker._mark_delivery_failed = Mock()
+    worker._record_button_receipt = Mock(return_value=True)
     worker._close_progress = Mock(return_value=False)
     result = worker._deliver_messages(
         1, 2, 123, 123,
@@ -77,6 +79,7 @@ def test_option_buttons_are_delivered_as_messages():
     )
     assert result is True
     telegram.send_message.assert_called_once_with(123, "Choose", option_buttons=["A", "B"])
+    worker._record_button_receipt.assert_called_once_with(1, "claim", 0, 456)
     telegram.send_document.assert_not_called()
     worker._mark_delivery_failed.assert_not_called()
     worker._executor.shutdown(wait=True)

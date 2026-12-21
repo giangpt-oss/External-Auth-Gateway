@@ -662,6 +662,24 @@ class TelegramAIWorker:
             db.commit()
             return res.rowcount == 1
 
+    def _record_button_receipt(self, update_db_id: int, claim_token: str,
+                               chunk_index: int, message_id: int) -> bool:
+        """Bind a delivered keyboard to its actual Telegram message across restarts."""
+        if type(message_id) is not int or message_id <= 0:
+            return False
+        with self.session_factory() as db:
+            row = db.query(TelegramUpdate).filter_by(id=update_db_id, claim_token=claim_token).first()
+            if not row:
+                return False
+            payload = json.loads(row.payload or '{}')
+            receipts = payload.setdefault('_button_receipts', [])
+            receipt = {'chunk_index': chunk_index, 'message_id': message_id}
+            if receipt not in receipts:
+                receipts.append(receipt)
+            row.payload = json.dumps(payload, ensure_ascii=False)
+            db.commit()
+        return True
+
     def _process_single_update(self, update_db_id: int) -> bool:
         claim_token = secrets.token_hex(16)
 
@@ -799,6 +817,8 @@ class TelegramAIWorker:
             req_payload["reply_to_text"] = reply_to_text
         if type(reply_msg.get('message_id')) is int:
             req_payload['reply_to_message_id'] = reply_msg['message_id']
+        if isinstance(payload.get('_verified_event'), dict):
+            req_payload['verified_event'] = payload['_verified_event']
 
         t_ai_start = time.time()
         try:
@@ -1079,6 +1099,7 @@ class TelegramAIWorker:
 
             try:
                 edited = False
+                button_message_id = None
                 if idx == 0 and artifact is None:
                     edit_kwargs = {}
                     if isinstance(chunk, dict) and chunk.get('type') == 'confirmation':
@@ -1092,7 +1113,8 @@ class TelegramAIWorker:
                                                   chunk if isinstance(chunk, str) else chunk['text'],
                                                   **edit_kwargs)
                 if edited:
-                    pass
+                    target = self._progress_target(update_db_id)
+                    button_message_id = target[1] if target else None
                 elif artifact is not None:
                     self.telegram_client.send_document(
                         chat_id, artifact["filename"], artifact["content"],
@@ -1101,16 +1123,24 @@ class TelegramAIWorker:
                     if idx == 0:
                         self._close_progress(update_db_id, 'Đã xử lý yêu cầu. File đã được gửi bên dưới.')
                 elif isinstance(chunk, dict) and chunk.get("type") == "options":
-                    self.telegram_client.send_message(chat_id, chunk["text"], option_buttons=chunk["option_buttons"])
+                    sent = self.telegram_client.send_message(chat_id, chunk["text"], option_buttons=chunk["option_buttons"])
+                    button_message_id = sent.get('message_id') if isinstance(sent, dict) else None
                 elif isinstance(chunk, dict) and chunk.get('type') == 'inline':
-                    self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
+                    sent = self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
+                    button_message_id = sent.get('message_id') if isinstance(sent, dict) else None
                 elif isinstance(chunk, dict):
-                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
-                                                      confirmation_labels=chunk.get('confirmation_labels'))
+                    sent = self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
+                                                             confirmation_labels=chunk.get('confirmation_labels'))
+                    button_message_id = sent.get('message_id') if isinstance(sent, dict) else None
                 else:
                     self.telegram_client.send_message(chat_id, chunk, parse_mode="")
                 if idx == 0 and artifact is None and not edited:
                     self._close_progress(update_db_id, 'Đã xử lý yêu cầu. Kết quả được gửi ở tin tiếp theo.')
+                if (isinstance(chunk, dict) and chunk.get('type') in ('confirmation', 'options', 'inline')
+                        and not self._record_button_receipt(update_db_id, claim_token, idx, button_message_id)):
+                    self._set_delivery_status(update_db_id, claim_token, 'delivery_unknown', status='failed',
+                                              error_desc='Keyboard delivered but message provenance was not saved')
+                    return True
             except (TelegramDeliveryUnknownError, httpx.TimeoutException, httpx.NetworkError) as e:
                 _logger.error(
                     "Delivery unknown on chunk %s/%s for update %s (req_id tg-%s): %s",

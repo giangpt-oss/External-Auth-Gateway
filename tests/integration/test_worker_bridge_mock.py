@@ -137,8 +137,10 @@ def test_end_to_end_telegram_to_ai_agent_and_delivered(cross_app_env):
         assert "Vũ Hoàng Yến" in up.ai_response
 
     # 4. Check Telegram received delivery
-    mock_telegram.send_message.assert_called_once()
-    args, kwargs = mock_telegram.send_message.call_args
+    assert mock_telegram.send_message.call_count == 2
+    progress_args, _ = mock_telegram.send_message.call_args_list[0]
+    assert "Đang xử lý" in progress_args[1]
+    args, kwargs = mock_telegram.send_message.call_args_list[1]
     assert args[0] == 88888  # chat_id
     assert "Vũ Hoàng Yến" in args[1]
     assert kwargs.get("parse_mode") == ""

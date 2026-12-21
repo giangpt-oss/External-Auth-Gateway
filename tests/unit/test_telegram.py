@@ -15,8 +15,21 @@ def test_confirmation_button_is_queued_as_a_scoped_command(telegram_components, 
 
     from app.models import TelegramUpdate
 
-    service, sf, _, client = telegram_components
+    service, sf, user_id, client = telegram_components
     service.enable_ai_forwarding = True
+    with sf() as db:
+        db.add(TelegramConnection(user_id=user_id, telegram_user_id=7, private_chat_id=7,
+                                  binding_id='test-binding', status='connected'))
+        db.add(TelegramUpdate(update_id=800, user_id=user_id, status='processed', attempts=1,
+            delivery_status='delivered', delivery_index=1,
+            payload=json.dumps({'update_id': 800, 'message': {
+                'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 7}, 'text': 'tạo báo giá'},
+                '_progress_message_id': 41}),
+            ai_response=json.dumps({'messages': ['Xác nhận'], 'telegram_binding_id': 'test-binding',
+                'confirmation_buttons': {'0': 'c_0123abcd'}}),
+            delivery_chunks=json.dumps([{'type': 'confirmation', 'text': 'Xác nhận',
+                                         'confirmation_id': 'c_0123abcd'}])))
+        db.commit()
     update = {'update_id': 801, 'callback_query': {
         'id': 'click', 'from': {'id': 7}, 'data': f'{choice}:c_0123abcd',
         'message': {'message_id': 41, 'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 99, 'is_bot': True}},
@@ -24,9 +37,10 @@ def test_confirmation_button_is_queued_as_a_scoped_command(telegram_components, 
     assert service.ingest_update(update)['status'] == 'ok'
     assert service.ingest_update(update)['duplicate']
     with sf() as db:
-        stored = json.loads(db.query(TelegramUpdate).one().payload)
+        stored = json.loads(db.query(TelegramUpdate).filter_by(update_id=801).one().payload)
         assert stored['message']['text'] == f'/{choice} c_0123abcd'
         assert stored['message']['from']['id'] == 7
+        assert stored['_verified_event']['source_request_id'] == 'tg-800'
     client.answer_callback_query.assert_called_with('click')
     client.clear_inline_keyboard.assert_called_once_with(7, 41)
 
