@@ -77,6 +77,7 @@ def test_concurrent_action_insert_no_500(test_setup):
         "telegram_user_id": 777,
         "chat_id": 777,
         "telegram_binding_id": "tg_bind_task3",
+        "google_account_id": 1, "google_selection_version": 1,
         "action": "calendar.create",
         "arguments": {
             "summary": "Concurrent Meeting",
@@ -114,7 +115,7 @@ def test_action_in_progress_expired_becomes_unknown_result(test_setup):
         old_time = datetime.now(UTC) - timedelta(seconds=60)
         import hashlib
         import json
-        p_hash = hashlib.sha256(json.dumps({"action": "calendar.create", "arguments": {"summary": "Old"}}, sort_keys=True).encode()).hexdigest()
+        p_hash = hashlib.sha256(json.dumps({"google_account_id": 1, "google_selection_version": 1, "action": "calendar.create", "arguments": {"summary": "Old"}}, sort_keys=True).encode()).hexdigest()
         op = ActionOperation(
             operation_id="op_expired_in_progress",
             user_id=user_id,
@@ -134,6 +135,7 @@ def test_action_in_progress_expired_becomes_unknown_result(test_setup):
             "telegram_user_id": 777,
             "chat_id": 777,
             "telegram_binding_id": "tg_bind_task3",
+            "google_account_id": 1, "google_selection_version": 1,
             "action": "calendar.create",
             "arguments": {"summary": "Old"},
         },

@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
+from app.internal.dependencies import rate_limit_response
+from app.odoo.client import OdooRateLimitError
 
 from app.models import User
 from app.reporting.schemas import TelegramScope
@@ -78,12 +80,18 @@ def authenticated_context(request, user_id: int, binding: TelegramScope):
         except Exception as exc:
             raise HTTPException(403, "Không thể giải mã thông tin xác thực Odoo.") from exc
         svc = _get_odoo_service(request, user)
-        _verify_odoo_account(svc, user.odoo_uid, secret)
-        profiles = svc.client.execute(user.odoo_uid, secret, "res.users", "read", [[user.odoo_uid]], {
-            "fields": ["company_ids", "company_id"],
-        })
-        if not profiles or not profiles[0].get("company_id"):
-            raise HTTPException(403, "Không xác định được công ty mặc định.")
-        profile = profiles[0]
+        verified = _verify_odoo_account(svc, user.odoo_uid, secret)
+        if isinstance(verified, dict) and verified.get("company_id"):
+            profile = verified
+        else:
+            try:
+                profiles = svc.client.execute(user.odoo_uid, secret, "res.users", "read", [[user.odoo_uid]], {
+                    "fields": ["company_ids", "company_id"],
+                })
+            except OdooRateLimitError as exc:
+                raise rate_limit_response(exc) from exc
+            if not profiles or not profiles[0].get("company_id"):
+                raise HTTPException(403, "Không xác định được công ty mặc định.")
+            profile = profiles[0]
         yield VerifiedContext(user, svc, secret, profile.get("company_ids", []), profile["company_id"][0],
                               session_factory=request.app.state.session_factory)

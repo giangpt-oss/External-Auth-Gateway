@@ -1,11 +1,15 @@
 """Authenticated read/prepare APIs. Creation uses the existing action ledger."""
+import json
+import secrets
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field
 
 from app.internal.security import verify_agent_secret
-from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError
+from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError, OdooRateLimitError
+from app.internal.dependencies import rate_limit_response
 from app.quotations.approval import read_approval_status
 from app.quotations.service import QuotationService, QuotationValidationError
 from app.reporting.context import authenticated_context
@@ -33,6 +37,7 @@ class PdfEditRequest(TelegramScope):
     token: str = Field(..., min_length=24, max_length=24)
     line_id: int | None = None
     quantity: float | None = None
+    price_unit: float | None = None
     payment_term_id: int | None = None
     pricelist_id: int | None = None
     validity_date: str | None = None
@@ -42,6 +47,8 @@ class PdfEditRequest(TelegramScope):
 class ApprovalDecisionRequest(TelegramScope):
     token: str = Field(..., min_length=24, max_length=24)
     feedback: str | None = None
+    feedback_id: str | None = Field(default=None, min_length=3, max_length=128)
+    reject: bool = False
 
 
 def enabled(request):
@@ -98,6 +105,8 @@ def lookup(user_id: int, request: Request, kind: str, query: str = "", company_i
             return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).lookup(kind, query, company_id)
         except OdooAccessError as exc:
             raise HTTPException(403, str(exc)) from exc
+        except OdooRateLimitError as exc:
+            raise rate_limit_response(exc) from exc
         except OdooNetworkError as exc:
             raise HTTPException(503, "Không thể kết nối Odoo.") from exc
         except QuotationValidationError as exc:
@@ -122,6 +131,27 @@ def approval_feedback_context(user_id: int, request: Request,
         ).filter(QuotationPdfToken.message_id.is_not(None),
                  QuotationPdfToken.created_at >= time.time() - TOKEN_TTL_SECONDS).count()
     return {"has_approver_pdf": count > 0}
+
+
+@router.get('/approval-context')
+def approval_context(user_id: int, request: Request, name: str | None = None,
+                     reply_to_message_id: int | None = None,
+                     binding: TelegramScope = Depends(query_scope)):
+    from app.quotations.pdf_review import resolve_approver_pdf_context
+
+    enabled(request)
+    with authenticated_context(request, user_id, binding) as ctx:
+        try:
+            return resolve_approver_pdf_context(request, ctx, user_id, binding,
+                name=name, reply_to_message_id=reply_to_message_id)
+        except OdooAccessError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OdooNetworkError as exc:
+            raise HTTPException(503, "Không thể kết nối Odoo.") from exc
+        except QuotationValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/prepare")
@@ -264,6 +294,27 @@ def pdf_retry(user_id: int, body: PdfRetryRequest, request: Request):
             raise HTTPException(502, str(exc)) from exc
 
 
+@router.get('/pdf-context')
+def pdf_context(user_id: int, request: Request, name: str | None = None,
+                reply_to_message_id: int | None = None,
+                binding: TelegramScope = Depends(query_scope)):
+    from app.quotations.pdf_review import resolve_sale_pdf_context
+
+    enabled(request)
+    with authenticated_context(request, user_id, binding) as ctx:
+        try:
+            return resolve_sale_pdf_context(request, ctx, user_id, binding,
+                name=name, reply_to_message_id=reply_to_message_id)
+        except OdooAccessError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OdooNetworkError as exc:
+            raise HTTPException(503, "Không thể kết nối Odoo.") from exc
+        except QuotationValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+
 @router.post("/pdf-open")
 def pdf_open(user_id: int, body: PdfTokenRequest, request: Request):
     from app.quotations.pdf_review import open_sale_pdf
@@ -297,6 +348,7 @@ def pdf_edit(user_id: int, body: PdfEditRequest, request: Request):
                 token=body.token,
                 line_id=body.line_id,
                 quantity=body.quantity,
+                price_unit=body.price_unit,
                 payment_term_id=body.payment_term_id,
                 pricelist_id=body.pricelist_id,
                 validity_date=body.validity_date,
@@ -356,7 +408,9 @@ def approval_decision(user_id: int, body: ApprovalDecisionRequest, request: Requ
     with authenticated_context(request, user_id, body) as ctx:
         try:
             return decide_approval_pdf(
-                request, ctx, user_id, body, token=body.token, feedback=body.feedback
+                request, ctx, user_id, body, token=body.token,
+                feedback=body.feedback, feedback_id=body.feedback_id,
+                reject=body.reject
             )
         except OdooAccessError as exc:
             raise HTTPException(403, str(exc)) from exc

@@ -9,6 +9,36 @@ from app.telegram.client import TelegramClient
 from app.telegram.service import TelegramService
 
 
+def test_option_keys_never_truncate_different_names():
+    from app.telegram.client import _encode_option_callback
+
+    prefix = "Công ty TNHH Thiết bị Y tế và Kỹ thuật Hải Minh "
+    keys = [_encode_option_callback(prefix + city) for city in ("HN", "HCM")]
+    assert len(set(keys)) == 2
+    assert all(len(key.encode()) <= 64 and "Công ty" not in key for key in keys)
+
+
+@pytest.mark.parametrize("text", ["/purchase_approve " + "b" * 24, "/quote_skip " + "b" * 24])
+def test_typed_callback_cannot_authorize(telegram_components, text):
+    service, _, _, _ = telegram_components
+    service.enable_ai_forwarding = True
+    result = service.ingest_update({"update_id": 88, "message": {
+        "chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "text": text,
+    }})
+    assert result["status"] == "ignored"
+
+
+def test_no_unbound_or_legacy_option_callbacks(telegram_components):
+    service, _, _, _ = telegram_components
+    service.enable_ai_forwarding = True
+    for uid, data in enumerate(("opt:yes", "confirm:c_0123abcd", "pappr:" + "a"*24), 1):
+        update = {"update_id": uid, "callback_query": {
+            "id": "click", "from": {"id": 7}, "data": data,
+            "message": {"message_id": 41, "chat": {"id": 7, "type": "private"}},
+        }}
+        assert service.ingest_update(update)["status"] == "ignored"
+
+
 @pytest.mark.parametrize('choice', ['confirm', 'cancel'])
 def test_confirmation_button_is_queued_as_a_scoped_command(telegram_components, choice):
     import json
@@ -17,6 +47,13 @@ def test_confirmation_button_is_queued_as_a_scoped_command(telegram_components, 
 
     service, sf, _, client = telegram_components
     service.enable_ai_forwarding = True
+    from app.telegram.results import remember
+
+    with sf() as db:
+        db.add(TelegramConnection(user_id=telegram_components[2], telegram_user_id=7, private_chat_id=7,
+                                  binding_id="binding", status="connected"))
+        db.commit()
+    remember(sf, 7, "binding", "tg-800", {"message_id": 41}, {"confirmation_id": "c_0123abcd"})
     update = {'update_id': 801, 'callback_query': {
         'id': 'click', 'from': {'id': 7}, 'data': f'{choice}:c_0123abcd',
         'message': {'message_id': 41, 'chat': {'id': 7, 'type': 'private'}, 'from': {'id': 99, 'is_bot': True}},
@@ -27,6 +64,7 @@ def test_confirmation_button_is_queued_as_a_scoped_command(telegram_components, 
         stored = json.loads(db.query(TelegramUpdate).one().payload)
         assert stored['message']['text'] == f'/{choice} c_0123abcd'
         assert stored['message']['from']['id'] == 7
+        assert stored['_verified_event']['command'] == choice
     client.answer_callback_query.assert_called_with('click')
     client.clear_inline_keyboard.assert_called_once_with(7, 41)
 
@@ -251,3 +289,62 @@ def test_telegram_rejects_already_linked_to_different_user(telegram_components):
     with session_factory() as db:
         conn = db.query(TelegramConnection).filter_by(user_id=user_id).first()
         assert conn is None
+
+
+def test_option_replay_and_source_scope(telegram_components):
+    import json
+    from app.models import TelegramUpdate
+    from app.telegram.client import _encode_option_callback
+    from app.telegram.results import attach_source, remember
+
+    service, sf, user_id, _ = telegram_components
+    service.enable_ai_forwarding = True
+    with sf() as db:
+        db.add(TelegramConnection(user_id=user_id, telegram_user_id=7, private_chat_id=7,
+                                  binding_id="link", status="connected"))
+        db.commit()
+    labels = ["Công ty TNHH Thiết bị Y tế và Kỹ thuật Hải Minh " + city for city in ("HN", "HCM")]
+    remember(sf, 7, "link", "tg-1", {"message_id": 41}, {"option_buttons": labels})
+    def click(uid, mid, label):
+        return service.ingest_update({"update_id": uid, "callback_query": {
+            "id": str(uid), "from": {"id": 7}, "data": _encode_option_callback(label),
+            "message": {"message_id": mid, "chat": {"id": 7, "type": "private"}},
+        }})
+    assert click(2, 42, labels[1])["status"] == "ignored"
+    assert click(3, 41, labels[1])["status"] == "ok"
+    assert click(4, 41, labels[0])["duplicate"]
+    with sf() as db:
+        payload = json.loads(db.query(TelegramUpdate).one().payload)
+        assert payload["message"]["text"] == labels[1]
+    req = dict(chat_id=7, telegram_binding_id="link", reply_to_message_id=41)
+    attach_source(sf, req, payload)
+    assert req["reply_to_result_key"] == "tg-1"
+    assert req["verified_event"]["target"] == labels[1]
+    remember(sf, 7, "link", "tg-5", {"message_id": 43}, {"option_buttons": labels})
+    assert click(6, 41, labels[0])["status"] == "ignored"
+    with sf() as db:
+        db.query(TelegramConnection).update({"binding_id": "new"})
+        db.commit()
+    assert click(7, 43, labels[0])["status"] == "ignored"
+
+
+def test_choice_is_never_a_gateway_command(telegram_components):
+    from app.telegram.results import remember
+    from app.telegram.client import _encode_option_callback
+    from app.models import TelegramUpdate
+
+    service, sf, user_id, client = telegram_components
+    service.enable_ai_forwarding = True
+    with sf() as db:
+        db.add(TelegramConnection(user_id=user_id, telegram_user_id=7, private_chat_id=7,
+                                  binding_id="link", status="connected"))
+        db.commit()
+    remember(sf, 7, "link", "tg-1", {"message_id": 41}, {"option_buttons": ["/help"]})
+    result = service.ingest_update({"update_id": 51, "callback_query": {
+        "id": "51", "from": {"id": 7}, "data": _encode_option_callback("/help"),
+        "message": {"message_id": 41, "chat": {"id": 7, "type": "private"}},
+    }})
+    assert result["status"] == "ignored"
+    client.send_message.assert_not_called()
+    with sf() as db:
+        assert db.query(TelegramUpdate).count() == 0

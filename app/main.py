@@ -1,3 +1,5 @@
+import logging
+import re
 from contextlib import asynccontextmanager
 from threading import Lock
 from urllib.parse import urlsplit
@@ -10,8 +12,41 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db import init_db
 
+logger = logging.getLogger(__name__)
+_BOT_TOKEN_LOG_RE = re.compile(r"/bot[^/\s]+/")
+
+
+class _RedactSecretsFilter(logging.Filter):
+    """Prevent Telegram bot tokens embedded in Bot API URLs from appearing in logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "/bot" in record.msg:
+            record.msg = _BOT_TOKEN_LOG_RE.sub("/bot<REDACTED>/", record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    _BOT_TOKEN_LOG_RE.sub("/bot<REDACTED>/", a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (_BOT_TOKEN_LOG_RE.sub("/bot<REDACTED>/", v) if isinstance(v, str) else v)
+                    for k, v in record.args.items()
+                }
+        return True
+
+
+def _configure_safe_http_logging() -> None:
+    for name in ("httpx", "httpcore"):
+        http_logger = logging.getLogger(name)
+        if http_logger.level == logging.NOTSET or http_logger.level < logging.WARNING:
+            http_logger.setLevel(logging.WARNING)
+        if not any(isinstance(f, _RedactSecretsFilter) for f in http_logger.filters):
+            http_logger.addFilter(_RedactSecretsFilter())
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    _configure_safe_http_logging()
     if settings is None:
         settings = Settings()
 
@@ -36,9 +71,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         quote_worker = None
         quote_execution_worker = None
         approval_sync_worker = None
+        quotation_event_sync_worker = None
         workspace_worker = None
         drive_index_worker = None
         if settings.ENABLE_QUOTATIONS and settings.APP_ENV != 'test':
+            if settings.ENABLE_QUOTATION_EVENT_SYNC and settings.ENABLE_QUOTATION_APPROVAL_SYNC:
+                raise RuntimeError('Chỉ bật một bộ đồng bộ duyệt Odoo để tránh gửi Telegram trùng.')
             from app.quotations.jobs import QuotePreparationWorker
             quote_worker = QuotePreparationWorker(settings, session_factory)
             quote_worker.start()
@@ -49,6 +87,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 from app.quotations.approval_sync import ApprovalSyncWorker
                 approval_sync_worker = ApprovalSyncWorker(settings, session_factory)
                 approval_sync_worker.start()
+            if settings.ENABLE_QUOTATION_EVENT_SYNC:
+                from app.quotations.event_sync import QuotationEventSyncWorker
+                quotation_event_sync_worker = QuotationEventSyncWorker(settings, session_factory)
+                quotation_event_sync_worker.start()
         if settings.ENABLE_REPORTING and settings.APP_ENV != "test":
             from app.reporting.worker import ReportWorker
             report_worker = ReportWorker(settings, session_factory)
@@ -166,11 +208,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                         if not updates:
                                             poller_stop_event.wait(0.1)
                                 else:
+                                    logger.warning(
+                                        "DevTelegramPoller HTTP %s: %s",
+                                        resp.status_code,
+                                        resp.text[:300],
+                                    )
                                     poller_stop_event.wait(1.5)
                             except httpx.TimeoutException:
                                 # Normal long-polling cycle completed without new updates
                                 continue
-                            except Exception:
+                            except Exception as exc:
+                                logger.warning("DevTelegramPoller error: %s", exc)
                                 poller_stop_event.wait(1.0)
 
                 p_thread = threading.Thread(
@@ -188,6 +236,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             quote_execution_worker.stop()
         if approval_sync_worker:
             approval_sync_worker.stop()
+        if quotation_event_sync_worker:
+            quotation_event_sync_worker.stop()
         if drive_index_worker:
             await drive_index_worker.stop()
         if workspace_worker:

@@ -3,11 +3,10 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
+from app.db import create_sqlite_engine
 from app.internal.cache import IdentityVerificationCache
 from app.models import Base, TelegramConnection, TelegramUpdate, User
 from app.telegram.client import TelegramClient
@@ -15,13 +14,10 @@ from app.telegram.worker import TelegramAIWorker
 
 
 @pytest.fixture
-def thread_safe_db():
-    # SQLite memory with StaticPool allows all threads in the process to share the exact same in-memory DB
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+def thread_safe_db(tmp_path):
+    # Use a file-backed SQLite DB with per-thread connections (matching production) instead of
+    # StaticPool, which shares a single sqlite3.Connection across concurrent threads.
+    engine = create_sqlite_engine(f"sqlite:///{tmp_path / 'chat_concurrency.db'}")
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
     try:

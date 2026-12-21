@@ -82,6 +82,7 @@ def test_action_idempotency_returns_cached_result(test_setup):
         "telegram_user_id": 777,
         "chat_id": 777,
         "telegram_binding_id": "tg_bind_idem_123",
+        "google_account_id": 1, "google_selection_version": 1,
         "action": "calendar.create",
         "arguments": {
             "summary": "Họp kế hoạch",
@@ -106,7 +107,7 @@ def test_action_idempotency_returns_cached_result(test_setup):
         res2 = client.post(f"/internal/v1/users/{user_id}/actions", json=payload, headers=headers)
         assert res2.status_code == 200
         data2 = res2.json()
-        assert data2 == data1
+        assert data2 == {"status": "completed"}
         # mock_google KHÔNG được gọi lần thứ hai!
         assert mock_google.create_calendar_event.call_count == 1
 
@@ -120,6 +121,7 @@ def test_action_idempotency_payload_mismatch_raises_409(test_setup):
         "telegram_user_id": 777,
         "chat_id": 777,
         "telegram_binding_id": "tg_bind_idem_123",
+        "google_account_id": 1, "google_selection_version": 1,
         "action": "calendar.create",
         "arguments": {
             "summary": "Họp kế hoạch",
@@ -132,6 +134,7 @@ def test_action_idempotency_payload_mismatch_raises_409(test_setup):
         "telegram_user_id": 777,
         "chat_id": 777,
         "telegram_binding_id": "tg_bind_idem_123",
+        "google_account_id": 1, "google_selection_version": 1,
         "action": "calendar.create",
         "arguments": {
             "summary": "Họp đột xuất (khác summary)",
@@ -162,6 +165,7 @@ def test_action_timeout_records_unknown_result(test_setup):
         "telegram_user_id": 777,
         "chat_id": 777,
         "telegram_binding_id": "tg_bind_idem_123",
+        "google_account_id": 1, "google_selection_version": 1,
         "action": "calendar.create",
         "arguments": {
             "summary": "Họp timeout",

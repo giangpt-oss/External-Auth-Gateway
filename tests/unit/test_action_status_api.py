@@ -96,7 +96,7 @@ def test_action_status_not_found(action_status_env):
     assert data["result"] is None
 
 
-def test_action_status_completed_returns_result(action_status_env):
+def test_google_action_status_completed_hides_result(action_status_env):
     client, settings, session_factory, user_id = action_status_env
     headers = {"Authorization": f"Bearer {settings.AGENT_TO_GATEWAY_SECRET}"}
 
@@ -105,7 +105,7 @@ def test_action_status_completed_returns_result(action_status_env):
         op = ActionOperation(
             operation_id="op_completed_123",
             user_id=user_id,
-            action="calendar.create",
+            action="calendar.create", google_account_id=1,
             payload_hash="hash_123",
             telegram_binding_id="bind_action_status_1",
             status="completed",
@@ -130,8 +130,8 @@ def test_action_status_completed_returns_result(action_status_env):
         assert data["operation_id"] == "op_completed_123"
         assert data["action"] == "calendar.create"
         assert data["status"] == "completed"
-        assert data["result"]["id"] == "cal_event_999"
-        assert data["result"]["summary"] == "Họp chiến lược"
+        assert data["result"] is None
+        assert "cal_event_999" not in resp.text
 
 
 def test_manually_closed_quote_remains_terminal_and_does_not_expose_audit(action_status_env):
@@ -195,7 +195,7 @@ def test_action_status_refuses_when_odoo_account_revoked(action_status_env):
         op = ActionOperation(
             operation_id="op_revoked_789",
             user_id=user_id,
-            action="calendar.create",
+            action="calendar.create", google_account_id=1,
             payload_hash="hash_789",
             telegram_binding_id="bind_action_status_1",
             status="completed",
@@ -228,7 +228,7 @@ def test_action_status_refuses_when_odoo_unavailable(action_status_env):
         op = ActionOperation(
             operation_id="op_unavail_101",
             user_id=user_id,
-            action="calendar.create",
+            action="calendar.create", google_account_id=1,
             payload_hash="hash_101",
             telegram_binding_id="bind_action_status_1",
             status="completed",
@@ -261,7 +261,7 @@ def test_action_status_refuses_when_action_permission_revoked(action_status_env)
         op = ActionOperation(
             operation_id="op_perm_revoked_202",
             user_id=user_id,
-            action="calendar.create",
+            action="calendar.create", google_account_id=1,
             payload_hash="hash_202",
             telegram_binding_id="bind_action_status_1",
             status="completed",

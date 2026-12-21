@@ -28,6 +28,16 @@ def identity(value):
     return value[0] if isinstance(value, list | tuple) and value else value
 
 
+def check_line_ids(lines):
+    seen = set()
+    for line in lines:
+        if isinstance(line, dict) and 'id' in line:
+            line_id = positive_id(line['id'])
+            if line_id in seen:
+                raise BusinessError('Mỗi dòng chỉ được sửa hoặc xóa một lần.')
+            seen.add(line_id)
+
+
 def positive_id(value):
     if type(value) is not int or value <= 0:
         raise BusinessError('ID phải là số nguyên dương được tra cứu từ Odoo.')
@@ -180,7 +190,7 @@ class BusinessService:
         if kind == 'suppliers' and not query and 'supplier_rank' in meta:
             domain.append(('supplier_rank', '>', 0))
         if kind == 'purchases':
-            fields.extend(f for f in ('amount_untaxed', 'amount_tax', 'amount_total', 'currency_id', 'order_line') if f in meta)
+            fields.extend(f for f in ('write_date', 'amount_untaxed', 'amount_tax', 'amount_total', 'currency_id', 'order_line') if f in meta)
         if kind == 'stock':
             fields.extend(f for f in ('picking_type_id', 'location_id', 'location_dest_id', 'origin', 'scheduled_date', 'move_ids', 'move_line_ids') if f in meta)
         if kind == 'picking_types':
@@ -210,22 +220,8 @@ class BusinessService:
             exact = [row for row in items if str(row.get('name', '')).casefold() == query.strip().casefold()]
             if len(exact) == 1 and len(items) <= 20:
                 row = exact[0]
-                move_fields = ('product_id', 'name', 'product_uom_qty', 'quantity', 'product_uom', 'state', 'returned_move_ids')
-                move_ids = row.get('move_ids', [])
-                moves = [self.record('stock.move', mid, move_fields) for mid in move_ids[:30]]
-                for mv in moves:
-                    done_qty = mv.get('quantity') if mv.get('quantity') is not None else (mv.get('product_uom_qty') or 0)
-                    returned = 0.0
-                    for ret_id in mv.get('returned_move_ids') or []:
-                        ret_mv = self.record('stock.move', ret_id, ['quantity', 'product_uom_qty', 'state'])
-                        if ret_mv.get('state') != 'cancel':
-                            returned += float(ret_mv.get('quantity') if ret_mv.get('quantity') is not None else (ret_mv.get('product_uom_qty') or 0))
-                    mv['returned_quantity'] = returned
-                    mv['returnable_quantity'] = max(0.0, float(done_qty) - returned)
-                row['moves'] = moves
-                ml_fields = ('product_id', 'quantity', 'qty_done', 'lot_id', 'move_id', 'product_uom_id', 'picked')
-                ml_ids = row.get('move_line_ids', [])
-                row['move_lines'] = [self.record('stock.move.line', mlid, ml_fields) for mlid in ml_ids[:50]]
+                from app.business.stock_quantities import enrich_lookup
+                enrich_lookup(self, row)
         return {'status': 'ok', 'kind': kind, 'items': items[:20], 'has_more': len(items) > 20}
 
     def capabilities(self, settings):
@@ -431,7 +427,7 @@ class BusinessService:
                      'stock.picking': ('move_ids', 'stock.move')}
         if model in relations:
             field, child = relations[model]
-            parent = self.record(model, row['id'], [field])
+            parent = self.record(model, row['id'], [field, 'partner_id', 'amount_tax', 'amount_total', 'currency_id'])
             ids = parent.get(field, [])
             if len(ids) > 200:
                 raise Unsupported('Chứng từ quá 200 dòng; chưa hỗ trợ thao tác qua agent.')
@@ -542,6 +538,7 @@ class BusinessService:
     def order_lines(self, definition, lines, parent=None):
         if not isinstance(lines, list) or not lines or len(lines) > 100:
             raise BusinessError('lines cần từ 1 đến 100 dòng.')
+        check_line_ids(lines)
         sale = definition.module == 'sales'
         model = 'sale.order.line' if sale else 'purchase.order.line'
         self.access(model, 'create')
@@ -557,7 +554,7 @@ class BusinessService:
                 raise BusinessError('Dòng hàng chứa trường chưa hỗ trợ.')
             line_id = item.get('id')
             if line_id:
-                existing = self.record(model, line_id, ['order_id', 'product_id'])
+                existing = self.record(model, line_id, ['order_id', 'product_id', qty, uom, taxes, 'price_unit', 'date_planned'])
                 if not parent or identity(existing['order_id']) != parent['id']:
                     raise OdooAccessError('Dòng hàng không thuộc chứng từ.')
                 self.access(model, 'unlink' if item.get('remove') else 'write')
@@ -566,7 +563,7 @@ class BusinessService:
                 if not line_id:
                     raise BusinessError('Cần ID dòng cần xóa.')
                 commands.append((2, line_id, 0))
-                preview.append({'remove_line_id': line_id})
+                preview.append({'remove_line_id': line_id, 'before': existing})
                 continue
             if item.get('price_confirmed') is not True and definition.name != 'business.purchases.create':
                 raise BusinessError('Cần chốt đơn giá price_confirmed=true cho từng dòng.')
@@ -605,6 +602,8 @@ class BusinessService:
                 values.update(planned)
             commands.append((1, line_id, values) if line_id else (0, 0, values))
             detail = dict(item, product=product.get('display_name') or product.get('name'))
+            if line_id:
+                detail['before'] = existing
             if not sale:
                 detail.update(unit=unit.get('name') or str(chosen_uom), taxes=tax_names)
             preview.append(detail)
@@ -687,6 +686,10 @@ class BusinessService:
                     commands, line_preview = self.order_lines(definition, payload['lines'], row)
                     values['order_line'] = commands
                     preview['lines'] = line_preview
+                    if row:
+                        parent = self.snapshot[(model, row['id'])]['values']
+                        preview['target'] = {**row, **{key: parent[key] for key in
+                            ('amount_total', 'amount_tax', 'partner_id', 'currency_id') if key in parent}}
                 if row and set(values) & {'partner_id', 'pricelist_id', 'currency_id', 'fiscal_position_id'} and 'order_line' not in values:
                     raise BusinessError('Đổi đối tác/bảng giá/tiền tệ cần chốt lại toàn bộ dòng hàng, giá và thuế.')
             # Preserve user text (HTML is escaped at the write boundary), freeze scalar defaults.
@@ -856,8 +859,11 @@ class BusinessService:
                 checkpoint(stage, data)
         before_line_ids = set()
         if definition.kind == 'update' and model in ('sale.order', 'purchase.order') and row:
-            before_row = self.record(model, row['id'], ['order_line'], track=False)
-            before_line_ids = set(before_row.get('order_line') or [])
+            before_line_ids = set(row.get('order_line') or [])
+        if definition.kind in ('update', 'stock_update') and payload.get('lines'):
+            # The preparation itself performs RPCs. Recheck parent and child
+            # revisions after those reads, immediately before dispatch.
+            self.verify_snapshot(snapshot)
         if definition.kind == 'create':
             result_id = self.ctx.call(model, 'create', [values])
             mark('created', {'model': model, 'id': result_id})
@@ -886,7 +892,7 @@ class BusinessService:
             result_id = row['id']
         else:
             from app.business.adapters import execute
-            return execute(self, definition, payload, row, operation_id, mark)
+            return execute(self, definition, payload, row, operation_id, mark, prepared_values=values)
         record = self.readback(model, result_id, [key for key in values if key != 'order_line'])
         expected = {
             'business.sales.confirm': {'sale'}, 'business.sales.cancel': {'cancel'}, 'business.sales.draft': {'draft'},

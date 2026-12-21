@@ -6,6 +6,7 @@ from app.config import Settings
 
 def test_config_dev_defaults():
     settings = Settings(
+        _env_file=None,
         APP_ENV="development",
         PUBLIC_BASE_URL="http://localhost:8080",
         ODOO_URL="https://mycompany.odoo.com",

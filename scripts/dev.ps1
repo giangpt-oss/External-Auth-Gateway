@@ -70,10 +70,11 @@ ignore_files = shutil.ignore_patterns(
     ".agent_data", "data", "*.db", "*.db-*", "*.sqlite*", "*.log",
 )
 integration_files = ("tests/integration",)
-# These two fixtures start Uvicorn from the real sibling repo on Windows.
+# Cross-app Uvicorn fixtures require both sibling repos; run purchase E2E via .\scripts\test_purchase_chat_e2e.ps1.
 excluded_files = (
     "tests/integration/test_full_lifecycle_cross_app.py",
     "tests/integration/test_live_cross_app_e2e.py",
+    "tests/integration/test_purchase_chat_approval_e2e.py",
 )
 
 selection = {

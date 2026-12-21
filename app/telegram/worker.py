@@ -1,3 +1,4 @@
+import base64
 import concurrent.futures
 import json
 import logging
@@ -6,6 +7,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 from cryptography.fernet import InvalidToken
@@ -22,6 +24,8 @@ from app.telegram.client import (
 )
 
 _logger = logging.getLogger(__name__)
+SUPPORTED_TELEGRAM_DOC_EXTS = {".pdf", ".docx", ".xlsx", ".xls", ".csv", ".txt", ".md", ".json", ".log"}
+MAX_TELEGRAM_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 class TelegramAIWorker:
@@ -137,18 +141,32 @@ class TelegramAIWorker:
                 .limit(20)
                 .all()
             )
+            in_flight = (
+                db.query(TelegramUpdate.id, TelegramUpdate.payload)
+                .filter(
+                    ((TelegramUpdate.status == "retry_wait") & (TelegramUpdate.retry_at > now))
+                    | ((TelegramUpdate.status == "processing_ai") & (TelegramUpdate.lease_expires_at > now))
+                    | ((TelegramUpdate.status == "ai_received") & (TelegramUpdate.delivery_status == "sending"))
+                )
+                .all()
+            )
+            blocked_chats = {self._extract_chat_id(p, default_id=uid) for uid, p in in_flight}
 
         if not candidates:
             return 0
 
-        # Select up to 4 candidates with distinct chat_ids not currently active
+        # Select up to 4 candidates with distinct chat_ids not currently active or waiting retry
         selected_tasks: list[tuple[int, int]] = []
         with self._chat_lock:
             for up_id, payload_str in candidates:
                 if len(selected_tasks) >= 4:
                     break
                 chat_id = self._extract_chat_id(payload_str, default_id=up_id)
-                if chat_id not in self._active_chat_ids and not any(c == chat_id for _, c in selected_tasks):
+                if (
+                    chat_id not in self._active_chat_ids
+                    and chat_id not in blocked_chats
+                    and not any(c == chat_id for _, c in selected_tasks)
+                ):
                     selected_tasks.append((up_id, chat_id))
                     self._active_chat_ids.add(chat_id)
 
@@ -338,6 +356,12 @@ class TelegramAIWorker:
             db.commit()
             changed = res.rowcount == 1
         if changed:
+            with self.session_factory() as db:
+                up_row = db.query(TelegramUpdate.update_id).filter_by(id=update_db_id).first()
+                if up_row and up_row[0]:
+                    from app.models import TelegramResult
+                    db.query(TelegramResult).filter_by(claimed=up_row[0]).update({"claimed": None})
+                    db.commit()
             if 'timeout' in error_desc.casefold() or 'network' in error_desc.casefold():
                 message = ('Yêu cầu chưa hoàn tất do kết nối hoặc quá thời gian chờ. '
                            'Hãy kiểm tra trạng thái trước khi thử lại thao tác ghi.')
@@ -709,7 +733,8 @@ class TelegramAIWorker:
         from_user = message.get("from", {})
         chat_id = chat.get("id")
         telegram_user_id = from_user.get("id")
-        text_content = (message.get("text") or "").strip()
+        text_content = (message.get("text") or message.get("caption") or "").strip()
+        doc_payload = message.get("document") if isinstance(message.get("document"), dict) else None
 
         if not chat_id or not telegram_user_id:
             self._mark_failed(
@@ -780,6 +805,69 @@ class TelegramAIWorker:
                 )
                 return False
 
+        uploaded_files: list[dict[str, str]] = []
+        has_unsupported_media = any(
+            bool(message.get(k)) for k in ("photo", "video", "voice", "audio", "video_note")
+        )
+        if has_unsupported_media and not (doc_payload and doc_payload.get("file_id")):
+            self._mark_delivered(update_db_id, claim_token)
+            self._notify_error(
+                chat_id,
+                "⚠️ Hiện tại bot chỉ hỗ trợ đọc tệp gửi dạng File/Document (PDF, Word .docx, Excel .xlsx/.xls, CSV, TXT, MD), "
+                "chưa hỗ trợ đọc ảnh nén (Photo), video hoặc ghi âm. Vui lòng gửi tài liệu dưới dạng Tệp đính kèm.",
+            )
+            return True
+        if doc_payload and doc_payload.get("file_id"):
+            raw_name = str(doc_payload.get("file_name") or "document").replace("\\", "/").split("/")[-1].strip() or "document"
+            ext = Path(raw_name).suffix.lower()
+            if ext not in SUPPORTED_TELEGRAM_DOC_EXTS:
+                self._mark_failed(
+                    update_db_id,
+                    f"Unsupported Telegram document extension: {ext}",
+                    claim_token=claim_token,
+                )
+                self._notify_error(
+                    chat_id,
+                    f"⚠️ Định dạng tệp `{raw_name}` chưa được hỗ trợ. Hiện hỗ trợ: PDF, Word (.docx), Excel (.xlsx/.xls), CSV, TXT, MD.",
+                )
+                return True
+            declared_size = doc_payload.get("file_size")
+            if isinstance(declared_size, int) and declared_size > MAX_TELEGRAM_UPLOAD_BYTES:
+                self._mark_failed(
+                    update_db_id,
+                    f"Telegram document exceeds size limit: {declared_size}",
+                    claim_token=claim_token,
+                )
+                self._notify_error(
+                    chat_id,
+                    f"⚠️ Tệp `{raw_name}` vượt quá giới hạn 10 MB nên chưa thể đọc tự động.",
+                )
+                return True
+            try:
+                file_bytes, _ = self.telegram_client.download_file(
+                    str(doc_payload["file_id"]),
+                    max_bytes=MAX_TELEGRAM_UPLOAD_BYTES,
+                )
+            except Exception as exc:
+                _logger.warning("Failed downloading Telegram document for update %s: %s", update_id, exc)
+                self._mark_failed(
+                    update_db_id,
+                    f"Document download failed: {type(exc).__name__}",
+                    claim_token=claim_token,
+                )
+                self._notify_error(
+                    chat_id,
+                    f"⚠️ Không thể tải tệp `{raw_name}` từ Telegram lúc này. Vui lòng thử gửi lại.",
+                )
+                return True
+            uploaded_files.append({
+                "filename": raw_name,
+                "mime_type": str(doc_payload.get("mime_type") or ""),
+                "content_base64": base64.b64encode(file_bytes).decode("ascii"),
+            })
+            if not text_content:
+                text_content = f"Đọc và tóm tắt nội dung tệp {raw_name}"
+
         # Allow the Agent to finish a PDF upload or a staged approval response.
         progress_msg_id = self._start_progress(update_db_id, claim_token, chat_id)
         ai_url = f"{self.settings.AI_AGENT_BASE_URL.rstrip('/')}/internal/v1/telegram/turn"
@@ -797,6 +885,12 @@ class TelegramAIWorker:
         }
         if reply_to_text:
             req_payload["reply_to_text"] = reply_to_text
+        if uploaded_files:
+            req_payload["uploaded_files"] = uploaded_files
+        if type(reply_msg.get('message_id')) is int:
+            req_payload['reply_to_message_id'] = reply_msg['message_id']
+        from app.telegram.results import attach_source
+        attach_source(self.session_factory, req_payload, payload)
 
         t_ai_start = time.time()
         try:
@@ -839,12 +933,8 @@ class TelegramAIWorker:
                     )
                     return True
 
-                if (delivery["attachments"] or delivery["confirmation_buttons"]
-                        or delivery.get('option_buttons') or delivery.get('inline_buttons')):
-                    delivery["telegram_binding_id"] = current_binding_id
-                    ai_response_str = json.dumps(delivery, ensure_ascii=False)
-                else:
-                    ai_response_str = json.dumps(delivery["messages"], ensure_ascii=False)
+                delivery["telegram_binding_id"] = current_binding_id
+                ai_response_str = json.dumps(delivery, ensure_ascii=False)
                 # Save response
                 if not self._save_ai_response(update_db_id, claim_token, ai_response_str):
                     _logger.warning(
@@ -1089,8 +1179,10 @@ class TelegramAIWorker:
                     edited = self._close_progress(update_db_id,
                                                   chunk if isinstance(chunk, str) else chunk['text'],
                                                   **edit_kwargs)
+                sent = None
                 if edited:
-                    pass
+                    target = self._progress_target(update_db_id)
+                    sent = {"message_id": target[1]} if target else None
                 elif artifact is not None:
                     self.telegram_client.send_document(
                         chat_id, artifact["filename"], artifact["content"],
@@ -1099,14 +1191,16 @@ class TelegramAIWorker:
                     if idx == 0:
                         self._close_progress(update_db_id, 'Đã xử lý yêu cầu. File đã được gửi bên dưới.')
                 elif isinstance(chunk, dict) and chunk.get("type") == "options":
-                    self.telegram_client.send_message(chat_id, chunk["text"], option_buttons=chunk["option_buttons"])
+                    sent = self.telegram_client.send_message(chat_id, chunk["text"], option_buttons=chunk["option_buttons"])
                 elif isinstance(chunk, dict) and chunk.get('type') == 'inline':
-                    self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
+                    sent = self.telegram_client.send_message(chat_id, chunk['text'], inline_keyboard=chunk['inline_keyboard'])
                 elif isinstance(chunk, dict):
-                    self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
+                    sent = self.telegram_client.send_message(chat_id, chunk["text"], confirmation_id=chunk["confirmation_id"],
                                                       confirmation_labels=chunk.get('confirmation_labels'))
                 else:
-                    self.telegram_client.send_message(chat_id, chunk, parse_mode="")
+                    sent = self.telegram_client.send_message(chat_id, chunk, parse_mode="")
+                from app.telegram.results import remember
+                remember(self.session_factory, chat_id, expected_binding_id, f"tg-{update_id}", sent, chunk)
                 if idx == 0 and artifact is None and not edited:
                     self._close_progress(update_db_id, 'Đã xử lý yêu cầu. Kết quả được gửi ở tin tiếp theo.')
             except (TelegramDeliveryUnknownError, httpx.TimeoutException, httpx.NetworkError) as e:

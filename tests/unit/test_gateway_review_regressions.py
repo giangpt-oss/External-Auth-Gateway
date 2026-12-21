@@ -69,6 +69,7 @@ def test_option_buttons_are_delivered_as_messages():
     worker._update_chunk_progress = Mock(return_value=True)
     worker._mark_delivered = Mock()
     worker._mark_delivery_failed = Mock()
+    worker._close_progress = Mock(return_value=False)
     result = worker._deliver_messages(
         1, 2, 123, 123,
         json.dumps({"messages": ["Choose"], "option_buttons": {"0": ["A", "B"]}}),

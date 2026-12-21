@@ -19,7 +19,7 @@ class OdooService:
         Ném OdooExternalUserError nếu share=True.
         Ném OdooAccessError/OdooAuthError nếu credential bị từ chối/thu hồi.
         Ném OdooNetworkError nếu timeout/mất kết nối."""
-        fields = ["id", "name", "login", "active", "share", "tz", "partner_id"]
+        fields = ["id", "name", "login", "active", "share", "tz", "partner_id", "company_id", "company_ids"]
         records = self.client.execute(
             uid=uid,
             secret=secret,

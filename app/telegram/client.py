@@ -66,13 +66,22 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
     ):
         raise ValueError('Invalid quotation confirmation labels')
     inline = payload.get('inline_buttons') or {}
+    def _valid_inline_button(btn: Any) -> bool:
+        if not isinstance(btn, dict):
+            return False
+        txt = btn.get('text')
+        cb = str(btn.get('callback_data') or '')
+        if txt in ('Bỏ qua', 'Bỏ qua mục này') and re.fullmatch(r'qskip:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Kiểm tra & hoàn tất duyệt' and re.fullmatch(r'qgrant:[0-9a-f]{24}', cb):
+            return True
+        return False
+
     if not isinstance(inline, dict) or any(
         str(index) not in message_indices
         or not isinstance(rows, list) or len(rows) != 1
         or not isinstance(rows[0], list) or len(rows[0]) != 1
-        or not isinstance(rows[0][0], dict)
-        or rows[0][0].get('text') not in ('Bỏ qua', 'Bỏ qua mục này')
-        or not re.fullmatch(r'qskip:[0-9a-f]{24}', str(rows[0][0].get('callback_data') or ''))
+        or not _valid_inline_button(rows[0][0])
         for index, rows in inline.items()
     ):
         raise ValueError('Invalid quotation optional button')
@@ -82,7 +91,7 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
         for index, opts in raw_option_buttons.items():
             idx_key = str(index)
             if idx_key in message_indices and isinstance(opts, list):
-                cleaned_opts = [plain_text(str(o)).strip()[:60] for o in opts if str(o).strip()][:4]
+                cleaned_opts = [str(o).strip() for o in opts if str(o).strip()][:4]
                 if cleaned_opts:
                     option_buttons[idx_key] = cleaned_opts
     return {
@@ -121,14 +130,8 @@ def agent_delivery_chunks(delivery, split_text):
 
 
 def _encode_option_callback(label: str) -> str:
-    """Encode quick-reply option label into Telegram callback_data <= 64 UTF-8 bytes."""
-    prefix = "opt:"
-    budget = 64 - len(prefix)
-    encoded = label.encode("utf-8")
-    if len(encoded) <= budget:
-        return prefix + label
-    trimmed = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
-    return prefix + trimmed
+    import hashlib
+    return "opt:" + hashlib.sha256(label.encode("utf-8")).hexdigest()[:32]
 
 
 class TelegramClient:
@@ -213,6 +216,47 @@ class TelegramClient:
             return result
         except httpx.TransportError as e:
             raise TelegramDeliveryUnknownError(f"Network error connecting to Telegram: {e}") from e
+
+    def download_file(self, file_id: str, *, max_bytes: int = 10 * 1024 * 1024) -> tuple[bytes, str]:
+        """Fetch and download a Telegram document safely within size bounds."""
+        if not self.bot_token:
+            raise TelegramError("Telegram Bot Token is not configured")
+        if not isinstance(file_id, str) or not file_id.strip():
+            raise TelegramError("Missing Telegram file_id")
+        try:
+            meta_resp = httpx.get(
+                self._get_url("getFile"),
+                params={"file_id": file_id.strip()},
+                timeout=15.0,
+            )
+            meta_data = meta_resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise TelegramError(f"Could not inspect Telegram file: {exc}") from exc
+        if not isinstance(meta_data, dict) or not meta_data.get("ok"):
+            desc = meta_data.get("description") if isinstance(meta_data, dict) else "Unknown error"
+            raise TelegramError(f"Telegram getFile rejected: {desc}")
+        result = meta_data.get("result") or {}
+        file_path = str(result.get("file_path") or "").strip().lstrip("/")
+        if not file_path or ".." in file_path.split("/"):
+            raise TelegramError("Invalid Telegram file_path")
+        file_size = result.get("file_size")
+        if isinstance(file_size, int) and file_size > max_bytes:
+            raise TelegramError("Telegram file exceeds maximum allowed size")
+        file_url = f"{self.API_BASE}/file/bot{self.bot_token}/{file_path}"
+        try:
+            with httpx.stream("GET", file_url, timeout=30.0) as dl_resp:
+                if dl_resp.status_code != 200:
+                    raise TelegramError(f"Telegram file download failed ({dl_resp.status_code})")
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in dl_resp.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise TelegramError("Telegram file exceeds maximum allowed size")
+                    chunks.append(chunk)
+                return b"".join(chunks), file_path
+        except httpx.HTTPError as exc:
+            raise TelegramError(f"Network error downloading Telegram file: {exc}") from exc
 
     def answer_callback_query(self, callback_id: str, text: str | None = None) -> None:
         payload = {"callback_query_id": callback_id}

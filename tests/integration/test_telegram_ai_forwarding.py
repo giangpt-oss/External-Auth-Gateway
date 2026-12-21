@@ -138,7 +138,10 @@ def test_telegram_ai_forwarding_success(temp_db_path, fernet_key):
             assert req_body["gateway_user_id"] == user_id
 
             # Verify messages sent to Telegram
-            assert mock_send.call_count == 2
+            progress, first, second = mock_send.call_args_list
+            assert "Đang xử lý" in progress.args[1]
+            assert "Nguyễn Văn A" in first.args[1]
+            assert "Họp chiến lược" in second.args[1]
 
     # Verify update status in DB
     with app.state.session_factory() as db:
@@ -146,7 +149,7 @@ def test_telegram_ai_forwarding_success(temp_db_path, fernet_key):
         assert up is not None
         assert up.status == "processed"
         assert up.delivery_status == "delivered"
-        assert "Nguyễn Văn A" in json.loads(up.ai_response)[0]
+        assert "Nguyễn Văn A" in json.loads(up.ai_response)["messages"][0]
 
 
 def test_telegram_ai_forwarding_uses_cached_response(temp_db_path, fernet_key):
