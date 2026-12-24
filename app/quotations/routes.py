@@ -98,11 +98,13 @@ def quotation_status(user_id: int, request: Request, name: str = Query(..., min_
 
 @router.get("/lookup")
 def lookup(user_id: int, request: Request, kind: str, query: str = "", company_id: int | None = None,
+           limit: int = Query(10, ge=1, le=50), offset: int = Query(0, ge=0),
            binding: TelegramScope = Depends(query_scope)):
     enabled(request)
     with authenticated_context(request, user_id, binding) as ctx:
         try:
-            return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).lookup(kind, query, company_id)
+            return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).lookup(
+                kind, query, company_id, limit=limit, offset=offset)
         except OdooAccessError as exc:
             raise HTTPException(403, str(exc)) from exc
         except OdooRateLimitError as exc:
@@ -152,6 +154,24 @@ def approval_context(user_id: int, request: Request, name: str | None = None,
             raise HTTPException(400, str(exc)) from exc
         except OdooError as exc:
             raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/preview")
+def preview_form(user_id: int, body: PrepareRequest, request: Request):
+    enabled(request)
+    with authenticated_context(request, user_id, body) as ctx:
+        try:
+            return QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret).preview_form(body.payload)
+        except OdooAccessError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OdooRateLimitError as exc:
+            raise rate_limit_response(exc) from exc
+        except OdooNetworkError as exc:
+            raise HTTPException(503, "Không thể kết nối Odoo.") from exc
+        except QuotationValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, "Odoo trả lỗi khi tính toán báo giá xem trước.") from exc
 
 
 @router.post("/prepare")
@@ -354,6 +374,42 @@ def pdf_edit(user_id: int, body: PdfEditRequest, request: Request):
                 validity_date=body.validity_date,
                 optional_fields=body.optional_fields,
             )
+        except OdooAccessError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OdooNetworkError as exc:
+            raise HTTPException(503, "Không thể kết nối Odoo.") from exc
+        except QuotationValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/reconciliation-accept")
+def reconciliation_accept(user_id: int, body: PdfTokenRequest, request: Request):
+    from app.quotations.pdf_review import accept_reconciliation_pdf
+
+    enabled(request)
+    with authenticated_context(request, user_id, body) as ctx:
+        try:
+            return accept_reconciliation_pdf(request, ctx, user_id, body, body.token)
+        except OdooAccessError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OdooNetworkError as exc:
+            raise HTTPException(503, "Không thể kết nối Odoo.") from exc
+        except QuotationValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OdooError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/reconciliation-recheck")
+def reconciliation_recheck(user_id: int, body: PdfTokenRequest, request: Request):
+    from app.quotations.pdf_review import recheck_reconciliation_pdf
+
+    enabled(request)
+    with authenticated_context(request, user_id, body) as ctx:
+        try:
+            return recheck_reconciliation_pdf(request, ctx, user_id, body, body.token)
         except OdooAccessError as exc:
             raise HTTPException(403, str(exc)) from exc
         except OdooNetworkError as exc:

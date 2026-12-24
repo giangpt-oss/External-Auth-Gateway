@@ -72,7 +72,12 @@ def result_text(result):
         currency = result.get('currency_id') or []
         label = currency[1] if isinstance(currency, list) and len(currency) > 1 else ''
         message += f"\nTổng tiền: {result['amount_total']} {label}."
-    if result.get('verification') == 'check_required':
+    if result.get('reconciliation_status') == 'mismatch' and result.get('reconciliation_diffs'):
+        from app.quotations.reconciliation import format_reconciliation_diff
+        message += '\n' + format_reconciliation_diff(result['reconciliation_diffs'])
+    elif result.get('reconciliation_status') == 'check_pending':
+        message += '\nChưa đọc lại được báo giá từ Odoo để đối chiếu. Đã tạm khóa gửi duyệt.'
+    elif result.get('verification') == 'check_required':
         message += '\nCần kiểm tra chênh lệch với bản xem trước trước khi sử dụng.'
     if result.get('approval'):
         message += '\nDuyệt nội bộ: ' + APPROVAL_LABELS.get(result['approval'].get('status'), APPROVAL_LABELS['unknown']) + '.'
@@ -167,14 +172,33 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                 document = None
                 if result is not None:
                     logging.getLogger(__name__).info('Quote operation %s stage=pdf_readback', op_id)
+                    saved_rec_status = result.get('reconciliation_status')
+                    saved_rec_diffs = result.get('reconciliation_diffs') or []
                     result = QuotationService(ctx.service.client, ctx.user.odoo_uid, ctx.secret)._readback(
                         result['id'], result['company_id'][0])
+                    from app.quotations.reconciliation import get_order_reconciliation
+                    rec_state = get_order_reconciliation(
+                        self.sf, tenant=tenant, database=database,
+                        order_id=result['id'], company_id=result['company_id'][0],
+                    )
+                    if rec_state:
+                        result['reconciliation_status'] = rec_state['status']
+                        result['reconciliation_diffs'] = rec_state['diffs']
+                        if rec_state['status'] in ('mismatch', 'check_pending'):
+                            result['verification'] = 'check_required'
+                    elif saved_rec_status:
+                        result['reconciliation_status'] = saved_rec_status
+                        result['reconciliation_diffs'] = saved_rec_diffs
+                        if saved_rec_status in ('mismatch', 'check_pending'):
+                            result['verification'] = 'check_required'
                     if getattr(self.settings, 'ENABLE_QUOTATION_APPROVAL_FLOW', False):
                         try:
                             result['approval'] = read_approval_status(ctx, result)
                         except Exception as exc:
                             result['approval'] = {'status': 'unknown'}
                             logging.getLogger(__name__).warning('Quote approval status unavailable: %s', type(exc).__name__)
+                        message = result_text(result)
+                    elif result.get('reconciliation_status') in ('mismatch', 'check_pending'):
                         message = result_text(result)
                     try:
                         logging.getLogger(__name__).info('Quote operation %s stage=pdf_render', op_id)
@@ -197,6 +221,7 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                         can_req = bool(
                             getattr(self.settings, 'ENABLE_QUOTATION_APPROVAL_FLOW', False)
                             and (result.get('approval') or {}).get('status') not in ('pending', 'approved')
+                            and result.get('reconciliation_status') not in ('mismatch', 'check_pending')
                         )
                         order_for_token = dict(result)
                         if not order_for_token.get('write_date'):
@@ -220,7 +245,12 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                             order=order_for_token,
                             company_id=result['company_id'][0],
                         )
-                        keyboard = sale_pdf_keyboard(pdf_token, can_request_approval=can_req)
+                        keyboard = sale_pdf_keyboard(
+                            pdf_token,
+                            can_request_approval=can_req,
+                            reconciliation_status=result.get('reconciliation_status'),
+                            order_url=result.get('url'),
+                        )
                     sent = client.send_document(
                         scope.chat_id,
                         filename,
@@ -232,7 +262,24 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                     if keyboard:
                         mark_pdf_token_delivered(self.sf, pdf_token, sent)
                 else:
-                    client.send_message(scope.chat_id, message)
+                    fallback_kb = None
+                    if result and result.get('state') == 'draft' and result.get('id') and result.get('company_id') and result.get('reconciliation_status') in ('mismatch', 'check_pending'):
+                        from app.quotations.pdf_review import issue_sale_pdf_token, mark_pdf_token_delivered, sale_pdf_keyboard
+                        pdf_token = issue_sale_pdf_token(
+                            self.sf, user_id=user_id, tenant=tenant, database=database,
+                            scope=scope, order=dict(result), company_id=result['company_id'][0],
+                        )
+                        fallback_kb = sale_pdf_keyboard(
+                            pdf_token, can_request_approval=False,
+                            reconciliation_status=result.get('reconciliation_status'),
+                            order_url=result.get('url'),
+                        )
+                    sent = client.send_message(
+                        scope.chat_id, message,
+                        reply_markup={'inline_keyboard': fallback_kb} if fallback_kb else None,
+                    )
+                    if fallback_kb:
+                        mark_pdf_token_delivered(self.sf, pdf_token, sent)
                 logging.getLogger(__name__).info('Quote operation %s stage=telegram_delivered', op_id)
             delivery = 'delivered'
         except Exception as exc:
@@ -381,8 +428,35 @@ class QuoteExecutionWorker(QuotePreparationWorker):
                     last_rpc = f'{model}.{method}'
 
                 service.on_rpc_started = record_rpc
-                result = service.create(op_id, payload,
-                    on_created=mark_created, on_create_started=mark_create_started)
+                confirmed_preview = payload.pop('_confirmed_preview', None) if isinstance(payload, dict) else None
+                confirmed_snapshot = None
+                if isinstance(confirmed_preview, dict):
+                    from app.quotations.reconciliation import build_snapshot_from_preview, save_confirmed_snapshot
+                    confirmed_snapshot = build_snapshot_from_preview(confirmed_preview, payload)
+                    save_confirmed_snapshot(self.sf, user_id, op_id, confirmed_snapshot)
+                if confirmed_snapshot is not None:
+                    result = service.create(op_id, payload,
+                        on_created=mark_created, on_create_started=mark_create_started,
+                        confirmed_snapshot=confirmed_snapshot)
+                else:
+                    result = service.create(op_id, payload,
+                        on_created=mark_created, on_create_started=mark_create_started)
+                from app.quotations.reconciliation import record_reconciliation_result
+                rec_status = result.get('reconciliation_status') or 'matched'
+                order_ver = None
+                if result.get('write_date'):
+                    from app.quotations.pdf_review import _order_version
+                    try:
+                        order_ver = _order_version(result)
+                    except Exception:
+                        order_ver = str(result.get('write_date'))
+                record_reconciliation_result(
+                    self.sf, user_id, op_id,
+                    status=rec_status,
+                    diffs=result.get('reconciliation_diffs') or [],
+                    actual_order=result,
+                    order_version=order_ver,
+                )
                 self._stage(user_id, op_id, 'readback_complete')
                 result['url'] = tenant.rstrip('/') + f"/web#id={result['id']}&model=sale.order&view_type=form"
             status = 'completed'
@@ -395,6 +469,9 @@ class QuoteExecutionWorker(QuotePreparationWorker):
             with self.sf() as db:
                 link = db.get(QuotationRecordLink, (user_id, op_id))
                 created = bool(link and link.order_id)
+            if created:
+                from app.quotations.reconciliation import record_reconciliation_result
+                record_reconciliation_result(self.sf, user_id, op_id, status='check_pending', diffs=[])
             status = 'unknown_result' if created or (create_dispatched and isinstance(exc, OdooNetworkError)) else 'failed'
             error = error_summary(exc)
             if isinstance(exc, OdooNetworkError) and last_rpc:

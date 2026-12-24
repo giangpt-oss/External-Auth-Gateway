@@ -199,7 +199,7 @@ class TelegramService:
                     delivery_status="none",
                     attempts=0,
                 )
-                if _event and _event["command"] in ("confirm", "cancel", "option", "quote_skip"):
+                if _event and _event["command"] in ("confirm", "cancel", "option", "quote_skip", "quote_zero_ok", "quote_zero_retry"):
                     from app.models import TelegramResult
                     changed = db.query(TelegramResult).filter_by(chat_id=chat_id,
                         message_id=_event["message_id"], binding_id=_event["binding_id"],
@@ -326,7 +326,8 @@ class TelegramService:
         legacy_quote_btn = re.fullmatch(r"(?:qe|qs|qa|qg|qr):[0-9a-f]{24}", data) if isinstance(data, str) else None
         opt_choice = data[4:].strip() if isinstance(data, str) and data.startswith("opt:") and len(data) > 4 else None
         quote_skip = re.fullmatch(r'qskip:([0-9a-f]{24})', data) if isinstance(data, str) else None
-        quote_btn = re.fullmatch(r"(qedit|qappr|qgrant|qfeed|qreject):([0-9a-f]{24})", data) if isinstance(data, str) else None
+        quote_zero = re.fullmatch(r'(qzok|qzno):([0-9a-f]{24})', data) if isinstance(data, str) else None
+        quote_btn = re.fullmatch(r"(qedit|qappr|qgrant|qfeed|qreject|qacc|qrechk):([0-9a-f]{24})", data) if isinstance(data, str) else None
         purchase_btn = re.fullmatch(r"(pedit|pappr|pgrant|pfeed|prej):([0-9a-f]{24})", data) if isinstance(data, str) else None
         message = callback.get("message") or {}
         actor = callback.get("from") or {}
@@ -356,7 +357,7 @@ class TelegramService:
         if not is_private_human or type(message_id) is not int or not callback_id:
             acknowledge()
             return result
-        if choice or opt_choice or quote_skip or purchase_btn:
+        if choice or opt_choice or quote_skip or quote_zero or purchase_btn:
             from app.telegram.results import resolve
             source = resolve(self.session_factory, chat_id, message_id, data)
             if not source and (choice or opt_choice or quote_skip):
@@ -391,6 +392,8 @@ class TelegramService:
             result = enqueue("option", source)
         elif quote_skip:
             result = enqueue("quote_skip", source)
+        elif quote_zero:
+            result = enqueue("quote_zero_ok" if quote_zero.group(1) == "qzok" else "quote_zero_retry", source)
         elif quote_btn and is_private_human:
             from app.quotations.pdf_review import QuotationPdfToken
             from app.telegram.results import resolve
@@ -437,8 +440,10 @@ class TelegramService:
                 "qgrant": "/quote_grant",
                 "qfeed": "/quote_feedback",
                 "qreject": "/quote_reject",
+                "qacc": "/quote_accept_diff",
+                "qrechk": "/quote_recheck",
             }
-            should_clear_keyboard = kind in ("qappr", "qgrant", "qreject")
+            should_clear_keyboard = kind in ("qappr", "qgrant", "qreject", "qacc", "qrechk")
             result = enqueue(cmd_map[kind][1:], dict(binding_id=quote_binding, target=qtoken,
                 source_request_id="quote-" + qtoken, expires_at=int(time.time()) + 300))
         elif purchase_btn and is_private_human:

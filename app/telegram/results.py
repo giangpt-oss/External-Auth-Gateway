@@ -55,7 +55,7 @@ def resolve(sf, chat_id, mid, data):
         target = json.loads(row.choices).get(data)
         if not conn or not target:
             return None
-        if data.startswith(("opt:", "qskip:")) and db.query(TelegramResult).filter(
+        if data.startswith(("opt:", "qskip:", "qzok:", "qzno:")) and db.query(TelegramResult).filter(
             TelegramResult.chat_id == chat_id, TelegramResult.binding_id == row.binding_id,
             TelegramResult.message_id > mid, TelegramResult.request_id != row.request_id,
         ).first():

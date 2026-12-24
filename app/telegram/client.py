@@ -75,13 +75,17 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
             return True
         if txt == 'Kiểm tra & hoàn tất duyệt' and re.fullmatch(r'qgrant:[0-9a-f]{24}', cb):
             return True
+        if txt == 'Áp dụng 0 đồng' and re.fullmatch(r'qzok:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Nhập lại giá' and re.fullmatch(r'qzno:[0-9a-f]{24}', cb):
+            return True
         return False
 
     if not isinstance(inline, dict) or any(
         str(index) not in message_indices
         or not isinstance(rows, list) or len(rows) != 1
-        or not isinstance(rows[0], list) or len(rows[0]) != 1
-        or not _valid_inline_button(rows[0][0])
+        or not isinstance(rows[0], list) or len(rows[0]) not in (1, 2)
+        or not all(_valid_inline_button(btn) for btn in rows[0])
         for index, rows in inline.items()
     ):
         raise ValueError('Invalid quotation optional button')
