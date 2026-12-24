@@ -63,6 +63,19 @@ def test_read_429_without_header_has_bounded_backoff(monkeypatch):
     client.close()
 
 
+def test_non_429_protocol_error_includes_http_status(monkeypatch):
+    client = OdooClient('https://test.odoo.com', 'test_db')
+    proxy = MagicMock()
+    proxy.execute_kw.side_effect = xmlrpc.client.ProtocolError(
+        'https://test.odoo.com/xmlrpc/2/object', 303, 'See Other', {})
+    monkeypatch.setattr(client, '_get_proxy', lambda _: proxy)
+    with pytest.raises(OdooNetworkError) as error:
+        client.execute(7, 'secret', 'res.users', 'read', [[7]])
+    assert 'HTTP 303' in str(error.value)
+    assert proxy.execute_kw.call_count == 1
+    client.close()
+
+
 def test_account_rate_limit_is_not_bad_credentials():
     from app.internal.dependencies import _verify_odoo_account
     from fastapi import HTTPException

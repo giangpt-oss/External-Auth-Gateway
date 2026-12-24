@@ -100,7 +100,9 @@ def login(
         is_production = settings.APP_ENV == "production"
         is_html = "text/html" in request.headers.get("Accept", "")
         if is_html:
-            resp = RedirectResponse(url="/", status_code=status.HTTP_303_SEE_OTHER)
+            theme = request.query_params.get("theme")
+            redirect_url = f"/?theme={theme}" if theme in ("light", "dark") else "/"
+            resp = RedirectResponse(url=redirect_url, status_code=status.HTTP_303_SEE_OTHER)
             resp.set_cookie(
                 key="session_id",
                 value=session_token,

@@ -265,7 +265,7 @@ class OdooClient:
                             return models.execute_kw(self.db, uid, secret, model, method, args, kwargs)
                 except xmlrpc.client.ProtocolError as exc:
                     if exc.errcode != 429:
-                        raise OdooNetworkError("Odoo trả lỗi HTTP khi xử lý yêu cầu.") from exc
+                        raise OdooNetworkError(f"Odoo trả lỗi HTTP {exc.errcode} khi xử lý yêu cầu.") from exc
                     retry_after = _retry_after(exc)
                     delay = retry_after if retry_after is not None else 0.5 * (2 ** retries) + random.uniform(0, 0.2)
                     # Only safe reads may be retried; never retry an uncertain write.
