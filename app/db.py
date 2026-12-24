@@ -146,6 +146,30 @@ def init_db(db_url: str) -> tuple[Engine, sessionmaker]:
         except Exception:
             pass
 
+        try:
+            insp = inspect(conn)
+            table_names = set(insp.get_table_names())
+            if "quotation_record_links" in table_names:
+                qcols = {c["name"] for c in insp.get_columns("quotation_record_links")}
+                new_qcols = (
+                    ("confirmed_snapshot_json", "TEXT"),
+                    ("reconciliation_status", "VARCHAR(32)"),
+                    ("reconciliation_diff_json", "TEXT"),
+                    ("reconciliation_actual_json", "TEXT"),
+                    ("reconciliation_order_version", "VARCHAR(128)"),
+                    ("reconciliation_accepted_by", "INTEGER"),
+                    ("reconciliation_accepted_at", "REAL"),
+                )
+                added = False
+                for cname, ctype in new_qcols:
+                    if cname not in qcols:
+                        conn.execute(text(f"ALTER TABLE quotation_record_links ADD COLUMN {cname} {ctype}"))
+                        added = True
+                if added:
+                    conn.commit()
+        except Exception:
+            pass
+
     if engine.dialect.name == "sqlite":
         with engine.begin() as conn:
             google_columns = {column["name"] for column in inspect(conn).get_columns("google_connections")}

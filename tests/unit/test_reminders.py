@@ -194,3 +194,30 @@ def test_outbox_deliver_due(reminder_components):
     with session_factory() as db:
         delivered_out = db.query(Outbox).filter_by(dedup_key="test_remind_1").first()
         assert delivered_out.status == "sent"
+
+
+def test_reminder_skips_mismatched_tenant_without_sending_credentials(reminder_components):
+    service, session_factory, user_id, _ = reminder_components
+    now = datetime(2026, 10, 21, 10, 0, 0, tzinfo=UTC)
+
+    with session_factory() as db:
+        db.add(
+            CalendarPair(
+                user_id=user_id,
+                google_subject="sub_88",
+                google_calendar_id="primary",
+                odoo_event_id=999,
+                google_event_id="g_999",
+                status="synced",
+            )
+        )
+        db.commit()
+
+    wrong_client = MagicMock()
+    wrong_client.url = "https://other-tenant.odoo.com"
+    wrong_client.db = "other-tenant"
+    service.odoo_client = wrong_client
+
+    count = service.enqueue_due(now_utc=now)
+    assert count == 0
+    wrong_client.execute.assert_not_called()

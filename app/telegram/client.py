@@ -66,13 +66,26 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
     ):
         raise ValueError('Invalid quotation confirmation labels')
     inline = payload.get('inline_buttons') or {}
+    def _valid_inline_button(btn: Any) -> bool:
+        if not isinstance(btn, dict):
+            return False
+        txt = btn.get('text')
+        cb = str(btn.get('callback_data') or '')
+        if txt in ('Bỏ qua', 'Bỏ qua mục này') and re.fullmatch(r'qskip:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Kiểm tra & hoàn tất duyệt' and re.fullmatch(r'qgrant:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Áp dụng 0 đồng' and re.fullmatch(r'qzok:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Nhập lại giá' and re.fullmatch(r'qzno:[0-9a-f]{24}', cb):
+            return True
+        return False
+
     if not isinstance(inline, dict) or any(
         str(index) not in message_indices
         or not isinstance(rows, list) or len(rows) != 1
-        or not isinstance(rows[0], list) or len(rows[0]) != 1
-        or not isinstance(rows[0][0], dict)
-        or rows[0][0].get('text') not in ('Bỏ qua', 'Bỏ qua mục này')
-        or not re.fullmatch(r'qskip:[0-9a-f]{24}', str(rows[0][0].get('callback_data') or ''))
+        or not isinstance(rows[0], list) or len(rows[0]) not in (1, 2)
+        or not all(_valid_inline_button(btn) for btn in rows[0])
         for index, rows in inline.items()
     ):
         raise ValueError('Invalid quotation optional button')
@@ -82,7 +95,7 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
         for index, opts in raw_option_buttons.items():
             idx_key = str(index)
             if idx_key in message_indices and isinstance(opts, list):
-                cleaned_opts = [plain_text(str(o)).strip()[:60] for o in opts if str(o).strip()][:4]
+                cleaned_opts = [str(o).strip() for o in opts if str(o).strip()][:4]
                 if cleaned_opts:
                     option_buttons[idx_key] = cleaned_opts
     return {
@@ -121,14 +134,8 @@ def agent_delivery_chunks(delivery, split_text):
 
 
 def _encode_option_callback(label: str) -> str:
-    """Encode quick-reply option label into Telegram callback_data <= 64 UTF-8 bytes."""
-    prefix = "opt:"
-    budget = 64 - len(prefix)
-    encoded = label.encode("utf-8")
-    if len(encoded) <= budget:
-        return prefix + label
-    trimmed = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
-    return prefix + trimmed
+    import hashlib
+    return "opt:" + hashlib.sha256(label.encode("utf-8")).hexdigest()[:32]
 
 
 class TelegramClient:

@@ -58,7 +58,20 @@ class QuotationPdfToken(Base):
     created_at = Column(Float, nullable=False, default=time.time)
 
 
-def sale_pdf_keyboard(token: str, *, can_request_approval: bool) -> list[list[dict[str, str]]]:
+def sale_pdf_keyboard(
+    token: str,
+    *,
+    can_request_approval: bool,
+    reconciliation_status: str | None = None,
+    order_url: str | None = None,
+) -> list[list[dict[str, str]]]:
+    if reconciliation_status == "mismatch":
+        row = [{"text": "Chấp nhận bản Odoo", "callback_data": f"qacc:{token}"}]
+        if order_url:
+            row.append({"text": "Mở trên Odoo", "url": order_url})
+        return [row]
+    if reconciliation_status == "check_pending":
+        return [[{"text": "Thử kiểm tra lại", "callback_data": f"qrechk:{token}"}]]
     return [[{"text": "Xác nhận gửi duyệt", "callback_data": f"qappr:{token}"}]] if can_request_approval else []
 
 
@@ -92,6 +105,8 @@ def _order_version(order: dict[str, Any]) -> str:
 
 def _can_request_approval(settings: Any, order: dict[str, Any]) -> bool:
     if order.get("state") != "draft":
+        return False
+    if order.get("reconciliation_status") in ("mismatch", "check_pending"):
         return False
     if not getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
         return False
@@ -257,8 +272,8 @@ def _read_order_for_token(ctx, order_id: int, company_id: int) -> dict[str, Any]
     schema = svc._schema("sale.order")
     fields = [
         f for f in (
-            "id", "name", "state", "write_date", "write_uid", "create_uid", "company_id", "currency_id",
-            "amount_total", "order_line", "partner_id", "pricelist_id",
+            "id", "name", "state", "write_date", "write_uid", "create_uid", "user_id", "company_id", "currency_id",
+            "amount_untaxed", "amount_tax", "amount_total", "order_line", "partner_id", "pricelist_id",
             "validity_date", "payment_term_id", *OPTIONAL_FIELDS,
         )
         if f in schema or f == "id"
@@ -276,7 +291,7 @@ def _read_order_for_token(ctx, order_id: int, company_id: int) -> dict[str, Any]
     order = dict(rows[0])
     line_schema = svc._schema("sale.order.line")
     line_fields = [
-        f for f in ("id", "write_date", "write_uid", "product_id", "name", "product_uom_qty", "price_unit")
+        f for f in ("id", "write_date", "write_uid", "product_id", "name", "product_uom_qty", "price_unit", "discount", "tax_id", "tax_ids", "product_uom", "product_uom_id", "price_subtotal", "price_total", "customer_lead")
         if f in line_schema or f == "id"
     ]
     order["lines"] = (
@@ -302,6 +317,11 @@ def _pdf_caption(order: dict[str, Any], prefix: str | None = None) -> str:
         currency = order.get("currency_id") or []
         cur_lbl = currency[1] if isinstance(currency, list | tuple) and len(currency) > 1 else ""
         lines.append(f"Tổng tiền: {order['amount_total']} {cur_lbl}".strip())
+    if order.get("reconciliation_status") == "mismatch" and order.get("reconciliation_diffs"):
+        from app.quotations.reconciliation import format_reconciliation_diff
+        lines.append(format_reconciliation_diff(order["reconciliation_diffs"]))
+    elif order.get("reconciliation_status") == "check_pending":
+        lines.append("Chưa đọc lại được báo giá từ Odoo để đối chiếu. Đã tạm khóa gửi duyệt.")
     if order.get("approval"):
         st = order["approval"].get("status")
         lines.append("Duyệt nội bộ: " + APPROVAL_LABELS.get(st, APPROVAL_LABELS["unknown"]))
@@ -460,9 +480,27 @@ def retry_sale_pdf(
                     {'active': 2})
                 db.commit()
         raise
+    from app.quotations.reconciliation import get_order_reconciliation
+    rec_state = get_order_reconciliation(
+        sf, tenant=ctx.user.tenant, database=ctx.user.database,
+        order_id=order["id"], company_id=chosen_company,
+    )
+    if rec_state:
+        order["reconciliation_status"] = rec_state["status"]
+        order["reconciliation_diffs"] = rec_state["diffs"]
     can_approve = ((marker_token is not None or _can_request_approval(settings, order))
+                   and order.get("reconciliation_status") not in ("mismatch", "check_pending")
                    and not _feedback_edit_required(sf, order['id'], chosen_company, version))
-    keyboard = sale_pdf_keyboard(token, can_request_approval=can_approve) if order.get("state") == "draft" else None
+    keyboard = (
+        sale_pdf_keyboard(
+            token,
+            can_request_approval=can_approve,
+            reconciliation_status=order.get("reconciliation_status"),
+            order_url=order.get("url"),
+        )
+        if order.get("state") == "draft"
+        else None
+    )
     client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
     try:
         sent = client.send_document(
@@ -596,7 +634,11 @@ def edit_sale_pdf(
     elif pricelist_id is not None:
         plid = _id(pricelist_id, "pricelist_id")
         svc._record("product.pricelist", plid, company_id, ["id", "display_name"])
+        old_plid = _m2o(order.get("pricelist_id"))
         svc._rpc("sale.order", "write", [[order["id"]], {"pricelist_id": plid}], company_id)
+        if old_plid != plid:
+            # Always recompute ALL line prices (including manual prices) when switching to a different pricelist.
+            svc._rpc("sale.order", "action_update_prices", [[order["id"]]], company_id)
     elif validity_date is not None:
         vdate = str(validity_date).strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", vdate):
@@ -630,6 +672,25 @@ def edit_sale_pdf(
     from app.quotations.event_sync import record_odoo_note_telegram_edit
     record_odoo_note_telegram_edit(sf, row, updated)
     _mark_feedback_edited(sf, order['id'], company_id)
+    from app.quotations.reconciliation import compare_snapshots, get_order_reconciliation, record_reconciliation_result
+    rec_state = get_order_reconciliation(
+        sf, tenant=ctx.user.tenant, database=ctx.user.database,
+        order_id=order['id'], company_id=company_id,
+    )
+    if rec_state and rec_state['status'] in ('mismatch', 'check_pending'):
+        if rec_state.get('confirmed_snapshot'):
+            new_diffs = compare_snapshots(rec_state['confirmed_snapshot'], updated)
+            new_rec_status = 'mismatch' if new_diffs else 'matched'
+            record_reconciliation_result(
+                sf, rec_state['user_id'], rec_state['operation_id'],
+                status=new_rec_status, diffs=new_diffs, actual_order=updated,
+                order_version=_order_version(updated),
+            )
+            updated['reconciliation_status'] = new_rec_status
+            updated['reconciliation_diffs'] = new_diffs
+        else:
+            updated['reconciliation_status'] = rec_state['status']
+            updated['reconciliation_diffs'] = rec_state['diffs']
     if getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
         updated["approval"] = read_approval_status(ctx, updated)
     try:
@@ -638,7 +699,12 @@ def edit_sale_pdf(
             sf, user_id=user_id, tenant=ctx.user.tenant, database=ctx.user.database,
             scope=scope, order=updated, company_id=company_id,
         )
-        keyboard = sale_pdf_keyboard(new_token, can_request_approval=_can_request_approval(settings, updated))
+        keyboard = sale_pdf_keyboard(
+            new_token,
+            can_request_approval=_can_request_approval(settings, updated),
+            reconciliation_status=updated.get('reconciliation_status'),
+            order_url=updated.get('url'),
+        )
         sent = TelegramClient(settings.TELEGRAM_BOT_TOKEN).send_document(
             scope.chat_id,
             filename,
@@ -936,6 +1002,20 @@ def submit_pdf_approval(request, ctx, user_id: int, scope: TelegramScope, token:
     if _feedback_edit_required(sf, order['id'], row.company_id, row.order_version):
         return {"status": "edit_required", "message":
                 f"Báo giá {order['name']} đang chờ sales sửa theo góp ý. Hãy nhập yêu cầu sửa kèm mã báo giá hoặc trả lời PDF; kiểm tra PDF mới rồi mới gửi duyệt lại."}
+
+    from app.quotations.reconciliation import format_reconciliation_diff, get_order_reconciliation
+    rec_state = get_order_reconciliation(
+        sf, tenant=row.tenant, database=row.database,
+        order_id=order["id"], company_id=row.company_id,
+    )
+    if rec_state and rec_state["status"] in ("mismatch", "check_pending"):
+        detail = format_reconciliation_diff(rec_state["diffs"]) if rec_state["status"] == "mismatch" else (
+            "Chưa đọc lại được báo giá từ Odoo để đối chiếu."
+        )
+        return {
+            "status": "reconciliation_required",
+            "message": f"Đã tạm khóa gửi duyệt báo giá {order['name']}.\n{detail}",
+        }
 
     adapter = QuotationApproval(ctx.service.client, ctx.user.odoo_uid, ctx.secret, row.company_id)
     initial_state = adapter.inspect(order["id"])
@@ -1928,14 +2008,15 @@ def decide_approval_pdf(
                 **decision_result,
                 'retry_button': {'text': 'Kiểm tra & hoàn tất duyệt', 'callback_data': f'qgrant:{token}'},
             }
-        with sf() as db:
-            db.query(QuotationPdfToken).filter_by(token=token).update({"active": 0})
-            if result_state.get("status") == "approved":
-                db.query(QuotationPdfToken).filter_by(
-                    role="approver", tenant=ctx.user.tenant, database=ctx.user.database,
-                    order_id=order["id"], active=1,
-                ).update({"active": 0})
-            db.commit()
+        elif decision_result.get('status') in ('approved', 'approved_pending'):
+            with sf() as db:
+                db.query(QuotationPdfToken).filter_by(token=token).update({"active": 0})
+                if result_state.get("status") == "approved":
+                    db.query(QuotationPdfToken).filter_by(
+                        role="approver", tenant=ctx.user.tenant, database=ctx.user.database,
+                        order_id=order["id"], active=1,
+                    ).update({"active": 0})
+                db.commit()
         next_stage_count = 0
         if decision_result['status'] == "approved_pending":
             refreshed = _read_order_for_token(ctx, order["id"], row.company_id)
@@ -2049,3 +2130,167 @@ def decide_approval_pdf(
     except OdooError as exc:
         return {'status': 'in_progress', 'message':
                 f"Góp ý báo giá {order['name']} chưa hoàn tất đối soát trên Odoo: {exc}. Không ghi chú lần hai."}
+
+
+def accept_reconciliation_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) -> dict[str, Any]:
+    """Accept Odoo's actual quotation values after reviewing the diff; never auto-submit approval."""
+    from app.quotations.reconciliation import (
+        build_snapshot_from_order,
+        compare_snapshots,
+        format_reconciliation_diff,
+        get_order_reconciliation,
+        record_reconciliation_result,
+        save_confirmed_snapshot,
+    )
+
+    settings = request.app.state.settings
+    sf = request.app.state.session_factory
+    row = _load_valid_token(
+        sf, token=token, role="sale", user_id=user_id,
+        tenant=ctx.user.tenant, database=ctx.user.database, scope=scope,
+    )
+    if not row:
+        return {"status": "stale", "message": "Nút xác nhận chênh lệch này đã cũ hoặc không còn hiệu lực. Hãy gửi lại PDF mới."}
+    rec_state = get_order_reconciliation(
+        sf, tenant=row.tenant, database=row.database,
+        order_id=row.order_id, company_id=row.company_id,
+    )
+    if not rec_state:
+        return {"status": "error", "message": "Không tìm thấy hồ sơ đối chiếu của báo giá này."}
+    order = _read_order_for_token(ctx, row.order_id, row.company_id)
+    current_ver = _order_version(order)
+    if current_ver != row.order_version:
+        baseline = rec_state.get("confirmed_snapshot") or rec_state.get("actual_snapshot") or {}
+        new_diffs = compare_snapshots(baseline, order)
+        record_reconciliation_result(
+            sf, rec_state["user_id"], rec_state["operation_id"],
+            status="mismatch" if new_diffs else "check_pending",
+            diffs=new_diffs, actual_order=order, order_version=current_ver,
+        )
+        order["reconciliation_status"] = "mismatch" if new_diffs else "check_pending"
+        order["reconciliation_diffs"] = new_diffs
+        try:
+            filename, content = render_quotation_pdf(ctx, order)
+            new_token = issue_sale_pdf_token(
+                sf, user_id=user_id, tenant=ctx.user.tenant, database=ctx.user.database,
+                scope=scope, order=order, company_id=row.company_id,
+            )
+            kb = sale_pdf_keyboard(new_token, can_request_approval=False,
+                                   reconciliation_status=order["reconciliation_status"], order_url=order.get("url"))
+            sent = TelegramClient(settings.TELEGRAM_BOT_TOKEN).send_document(
+                scope.chat_id, filename, content,
+                caption=_pdf_caption(order, prefix=f"Báo giá {order['name']} vừa thay đổi thêm trên Odoo. Hãy kiểm tra lại chênh lệch mới."),
+                content_type="application/pdf", inline_keyboard=kb,
+            )
+            mark_pdf_token_delivered(sf, new_token, sent)
+        except Exception as exc:
+            logger.warning("Reconciliation re-diff PDF send failed: %s", type(exc).__name__)
+        return {
+            "status": "stale",
+            "message": f"Báo giá {order['name']} vừa thay đổi thêm trên Odoo.\n{format_reconciliation_diff(new_diffs)}",
+        }
+    if rec_state.get("actual_snapshot") and compare_snapshots(rec_state["actual_snapshot"], order):
+        baseline = rec_state.get("confirmed_snapshot") or rec_state["actual_snapshot"]
+        new_diffs = compare_snapshots(baseline, order)
+        record_reconciliation_result(
+            sf, rec_state["user_id"], rec_state["operation_id"],
+            status="mismatch", diffs=new_diffs, actual_order=order, order_version=current_ver,
+        )
+        return {
+            "status": "stale",
+            "message": f"Dữ liệu Odoo của {order['name']} đã thay đổi so với cảnh báo trước đó.\n{format_reconciliation_diff(new_diffs)}",
+        }
+    if rec_state["status"] == "accepted":
+        return {"status": "accepted", "message": f"Báo giá {order['name']} đã được xác nhận chấp nhận bản Odoo trước đó."}
+    save_confirmed_snapshot(sf, rec_state["user_id"], rec_state["operation_id"], build_snapshot_from_order(order))
+    record_reconciliation_result(
+        sf, rec_state["user_id"], rec_state["operation_id"],
+        status="accepted", diffs=[], actual_order=order, order_version=current_ver, accepted_by=user_id,
+    )
+    order["reconciliation_status"] = "accepted"
+    order["reconciliation_diffs"] = []
+    if getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
+        order["approval"] = read_approval_status(ctx, order)
+    try:
+        filename, content = render_quotation_pdf(ctx, order)
+        new_token = issue_sale_pdf_token(
+            sf, user_id=user_id, tenant=ctx.user.tenant, database=ctx.user.database,
+            scope=scope, order=order, company_id=row.company_id,
+        )
+        kb = sale_pdf_keyboard(new_token, can_request_approval=_can_request_approval(settings, order))
+        sent = TelegramClient(settings.TELEGRAM_BOT_TOKEN).send_document(
+            scope.chat_id, filename, content,
+            caption=_pdf_caption(order, prefix=f"Đã ghi nhận chấp nhận bản Odoo cho báo giá {order['name']}. Bạn có thể bấm Xác nhận gửi duyệt nếu cần."),
+            content_type="application/pdf", inline_keyboard=kb,
+        )
+        mark_pdf_token_delivered(sf, new_token, sent)
+    except Exception as exc:
+        logger.warning("Reconciliation accepted PDF send failed: %s", type(exc).__name__)
+    return {
+        "status": "accepted",
+        "order_id": order["id"],
+        "name": order["name"],
+        "message": f"Đã ghi nhận chấp nhận bản Odoo cho báo giá {order['name']} và cập nhật mốc đối chiếu. Chưa tự gửi duyệt hay xác nhận đơn bán.",
+    }
+
+
+def recheck_reconciliation_pdf(request, ctx, user_id: int, scope: TelegramScope, token: str) -> dict[str, Any]:
+    """Read-only retry to read back Odoo order and compare with confirmed snapshot."""
+    from app.quotations.reconciliation import (
+        compare_snapshots,
+        format_reconciliation_diff,
+        get_order_reconciliation,
+        record_reconciliation_result,
+    )
+
+    settings = request.app.state.settings
+    sf = request.app.state.session_factory
+    row = _load_valid_token(
+        sf, token=token, role="sale", user_id=user_id,
+        tenant=ctx.user.tenant, database=ctx.user.database, scope=scope,
+    )
+    if not row:
+        return {"status": "stale", "message": "Nút kiểm tra lại này đã cũ. Hãy nhắn gửi lại PDF mới."}
+    rec_state = get_order_reconciliation(
+        sf, tenant=row.tenant, database=row.database,
+        order_id=row.order_id, company_id=row.company_id,
+    )
+    if not rec_state:
+        return {"status": "error", "message": "Không tìm thấy hồ sơ đối chiếu của báo giá này."}
+    order = _read_order_for_token(ctx, row.order_id, row.company_id)
+    baseline = rec_state.get("confirmed_snapshot")
+    if not baseline:
+        return {"status": "check_pending", "message": "Chưa có mốc xác nhận gốc để đối chiếu. Vui lòng kiểm tra trên Odoo."}
+    diffs = compare_snapshots(baseline, order)
+    new_status = "mismatch" if diffs else "matched"
+    record_reconciliation_result(
+        sf, rec_state["user_id"], rec_state["operation_id"],
+        status=new_status, diffs=diffs, actual_order=order, order_version=_order_version(order),
+    )
+    order["reconciliation_status"] = new_status
+    order["reconciliation_diffs"] = diffs
+    if getattr(settings, "ENABLE_QUOTATION_APPROVAL_FLOW", False):
+        order["approval"] = read_approval_status(ctx, order)
+    try:
+        filename, content = render_quotation_pdf(ctx, order)
+        new_token = issue_sale_pdf_token(
+            sf, user_id=user_id, tenant=ctx.user.tenant, database=ctx.user.database,
+            scope=scope, order=order, company_id=row.company_id,
+        )
+        kb = sale_pdf_keyboard(new_token, can_request_approval=_can_request_approval(settings, order),
+                               reconciliation_status=new_status, order_url=order.get("url"))
+        prefix = (f"Đã đọc lại báo giá {order['name']} và phát hiện chênh lệch." if diffs
+                  else f"Đã đọc lại báo giá {order['name']}: khớp với bản đã xác nhận.")
+        sent = TelegramClient(settings.TELEGRAM_BOT_TOKEN).send_document(
+            scope.chat_id, filename, content, caption=_pdf_caption(order, prefix=prefix),
+            content_type="application/pdf", inline_keyboard=kb,
+        )
+        mark_pdf_token_delivered(sf, new_token, sent)
+    except Exception as exc:
+        logger.warning("Reconciliation recheck PDF send failed: %s", type(exc).__name__)
+    return {
+        "status": new_status,
+        "order_id": order["id"],
+        "name": order["name"],
+        "message": format_reconciliation_diff(diffs) if diffs else f"Báo giá {order['name']} khớp với bản đã xác nhận.",
+    }

@@ -115,7 +115,7 @@ def resolve_identity(
                     },
                 )
 
-            selection_ver = selection.selection_version if selection else 1
+            selection_ver = selection.selection_version if selection else (1 if g_conn else None)
             return {
                 "contract_version": 2,
                 "status": "OK",

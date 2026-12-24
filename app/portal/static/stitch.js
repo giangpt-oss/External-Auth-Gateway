@@ -432,7 +432,7 @@ if (initialVerifyBtn && context.telegramLinked && context.telegramState !== "ver
   const label = initialVerifyBtn.querySelector("span:last-child");
   if (label) label.textContent = "Liên kết lại Telegram";
 }
-if (initialQr && context.telegramConfigured && !context.telegramLinked) {
+if (initialQr && context.telegramConfigured && !context.telegramLinked && !context.error) {
   verifyTelegram(initialVerifyBtn, { silent: true });
 }
 

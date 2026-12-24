@@ -92,6 +92,7 @@ def test_gmail_send_permission_denied_not_wrapped_as_completed(gateway_test_env)
                 "telegram_user_id": 123,
                 "chat_id": 123,
                 "telegram_binding_id": "bind_1",
+                "google_account_id": 1, "google_selection_version": 1,
                 "action": "gmail.send",
                 "arguments": {
                     "to": "test@example.com",
@@ -126,6 +127,7 @@ def test_gmail_send_missing_message_id_fails(gateway_test_env):
                 "telegram_user_id": 123,
                 "chat_id": 123,
                 "telegram_binding_id": "bind_1",
+                "google_account_id": 1, "google_selection_version": 1,
                 "action": "gmail.send",
                 "arguments": {
                     "to": "test@example.com",

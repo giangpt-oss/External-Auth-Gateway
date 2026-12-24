@@ -5,10 +5,13 @@ Unexpected wizards are returned to the user without selecting their defaults.
 """
 from dataclasses import replace
 from html import escape
+from decimal import Decimal
+
+from app.business import stock_quantities as stock
 
 from app.business.catalog import LOOKUPS, TARGET_MODELS
 from app.business.note_mentions import build_note_message_kwargs, prepare_note_mentions
-from app.business.service import BusinessError, Unsupported, identity, number, positive_id
+from app.business.service import BusinessError, Unsupported, check_line_ids, identity, number, positive_id
 
 
 def options(payload, allowed):
@@ -41,13 +44,14 @@ def stock_lines(service, payload, row):
     lines = payload.get('lines')
     if not isinstance(lines, list) or not lines or len(lines) > 100:
         raise BusinessError('Cần 1–100 dòng hàng kho.')
+    check_line_ids(lines)
     commands, preview = [], []
     for line in lines:
         if not isinstance(line, dict) or set(line) - {'id', 'product_id', 'quantity', 'uom_id', 'name', 'remove'}:
             raise BusinessError('Dòng kho chưa hợp lệ.')
         move_id = line.get('id')
         if move_id:
-            move = service.record('stock.move', move_id, ['picking_id', 'state'])
+            move = service.record('stock.move', move_id, ['picking_id', 'state', 'product_id', 'product_uom_qty', 'product_uom'])
             if not row or identity(move.get('picking_id')) != row['id'] or move.get('state') != 'draft':
                 raise BusinessError('Chỉ sửa dòng nháp thuộc phiếu này.')
             service.access('stock.move', 'unlink' if line.get('remove') else 'write')
@@ -58,7 +62,7 @@ def stock_lines(service, payload, row):
             if not move_id:
                 raise BusinessError('Cần ID dòng cần xóa.')
             commands.append((2, move_id, 0))
-            preview.append(line)
+            preview.append({'remove_line_id': move_id, 'before': move})
             continue
         product = service.record('product.product', line.get('product_id'), ['uom_id', 'active'])
         if product.get('active') is False:
@@ -75,7 +79,7 @@ def stock_lines(service, payload, row):
             service.record('stock.location', selected)
             values[field] = selected
         commands.append((1, move_id, values) if move_id else (0, 0, values))
-        preview.append(dict(line, product=product.get('display_name')))
+        preview.append(dict(line, product=product.get('display_name'), before=move if move_id else None))
     return commands, preview
 
 
@@ -95,6 +99,11 @@ def prepare(service, definition, payload, row):
         choice = opts.get('backorder') or source.get('choice')
         if choice not in ('create', 'cancel'):
             return {'missing': ['options.backorder (create/cancel)']}
+        if choice != source.get('choice') or not source.get('snapshot'):
+            raise BusinessError('Không thể thay đổi lựa chọn của bước đã lưu.')
+        service.verify_snapshot(source['snapshot'])
+        if not stock.lines_match(service, row['id'], source['execution']):
+            raise BusinessError('Dòng thực hiện đã thay đổi sau khi lưu.')
         service.access('stock.backorder.confirmation', 'create')
         wizard_id = source.get('wizard_id')
         if wizard_id:
@@ -192,48 +201,15 @@ def prepare(service, definition, payload, row):
                 'notice': 'Gửi nội dung và file đã chọn. Không tự sinh/gắn PDF hoặc thêm người nhận; kết quả gửi được theo dõi riêng.'}}
     if kind == 'validate':
         opts = options(payload, {'backorder'})
-        missing = []
-        if opts.get('backorder') not in ('create', 'cancel'):
-            missing.append('options.backorder (create/cancel)')
-        if row:
-            service.button(replace(definition, method='button_validate'), row)
-            picking = service.record(model, row['id'], ['move_line_ids', 'picking_type_id'])
-            service.record('stock.picking.type', identity(picking['picking_type_id']), ['create_backorder'])
-            lines = payload.get('lines')
-            if not isinstance(lines, list) or not lines or len(lines) > 200:
-                missing.append('lines (id dòng thực hiện, quantity, lot_id nếu cần)')
-            else:
-                seen = set()
-                for item in lines:
-                    if not isinstance(item, dict) or set(item) - {'id', 'move_id', 'quantity', 'lot_id'}:
-                        raise BusinessError('Dòng thực hiện nhận id hoặc move_id mới, quantity, lot_id.')
-                    if item.get('id'):
-                        line = service.record('stock.move.line', item['id'], ['picking_id', 'product_id', 'lot_id', 'product_uom_id', 'location_id', 'location_dest_id', 'quantity', 'qty_done', 'picked'])
-                        if identity(line.get('picking_id')) != row['id'] or line['id'] in seen:
-                            raise BusinessError('Dòng thực hiện bị trùng hoặc thuộc phiếu khác.')
-                        seen.add(line['id'])
-                        service.rules('stock.move.line', [line['id']], 'write')
-                    else:
-                        service.access('stock.move.line', 'create')
-                        move = service.record('stock.move', item.get('move_id'), ['picking_id', 'product_id', 'product_uom', 'location_id', 'location_dest_id', 'state'])
-                        if identity(move['picking_id']) != row['id'] or move.get('state') in ('done', 'cancel'):
-                            raise BusinessError('Dòng hàng mới không thuộc phiếu đang thực hiện.')
-                        line = {'product_id': move['product_id']}
-                    amount = number(item.get('quantity'))
-                    product = service.record('product.product', identity(line['product_id']), ['tracking'])
-                    lot_id = item.get('lot_id') or identity(line.get('lot_id'))
-                    if product.get('tracking') in ('lot', 'serial') and amount:
-                        if not lot_id:
-                            raise BusinessError('Cần chọn lô/serial thật cho từng dòng thực hiện.')
-                        lot = service.record('stock.lot', lot_id, ['product_id'])
-                        if identity(lot['product_id']) != identity(line['product_id']):
-                            raise BusinessError('Lô/serial không thuộc sản phẩm.')
-                        if product.get('tracking') == 'serial' and amount != 1:
-                            raise BusinessError('Mỗi dòng serial phải có số lượng 1 hoặc 0.')
-                if seen != set(picking.get('move_line_ids', [])):
-                    raise BusinessError('Cần chốt mọi dòng thực hiện, kể cả dòng số lượng 0; không tự giữ số lượng mặc định.')
-                service.access('stock.move.line', 'write')
-        return {'missing': missing, 'preview': {'execution_lines': payload.get('lines'), 'backorder': opts.get('backorder')}}
+        payload.setdefault('options', {})
+        if not row:
+            return {}
+        service.button(replace(definition, method='button_validate'), row)
+        picking = service.record(model, row['id'], ['move_ids', 'move_line_ids', 'picking_type_id', 'backorder_ids'])
+        lines = payload.get('lines')
+        if not lines or len(lines) > 200:
+            return {'missing': ['lines (id dòng thực hiện, quantity, lot_id nếu cần)']}
+        return stock.prepare_delivery(service, picking, lines, opts.get('backorder'))
     if kind == 'return':
         opts = options(payload, {'location_id'})
         service.access('stock.return.picking', 'create')
@@ -265,18 +241,14 @@ def prepare(service, definition, payload, row):
             for item in lines:
                 if not isinstance(item, dict) or set(item) != {'move_id', 'quantity'}:
                     raise BusinessError('Dòng trả hàng cần move_id và quantity.')
-                move = service.record('stock.move', item['move_id'], ['picking_id', 'product_id', 'quantity', 'product_uom_qty', 'state', 'returned_move_ids'])
+                move = service.record('stock.move', item['move_id'], ['picking_id', 'product_id', 'quantity', 'quantity_done', 'product_uom', 'state', 'returned_move_ids'])
                 if not row or identity(move['picking_id']) != row['id'] or move.get('state') != 'done' or move['id'] in seen:
                     raise BusinessError('Dòng trả hàng không hợp lệ.')
                 seen.add(move['id'])
                 qty = number(item['quantity'])
-                done = move.get('quantity', move.get('product_uom_qty', 0))
-                returned = 0
-                for return_id in move.get('returned_move_ids', []):
-                    other = service.record('stock.move', return_id, ['quantity', 'product_uom_qty', 'state'])
-                    if other.get('state') != 'cancel':
-                        returned += other.get('quantity', other.get('product_uom_qty', 0))
-                if qty <= 0 or qty > done - returned:
+                unit, _, limit = stock.available(service, move)
+                amount = Decimal(str(qty))
+                if qty <= 0 or amount > limit or stock.rounded(amount, unit) != amount:
                     raise BusinessError('Số lượng trả vượt phần còn có thể trả.')
         return {'missing': missing, 'preview': {'return_lines': lines, 'destination': opts.get('location_id'), 'notice': 'Tạo phiếu trả hàng theo quy trình Odoo; chưa tự hoàn tất phiếu trả.'}}
     if kind == 'inventory':
@@ -334,7 +306,7 @@ def wizard_result(service, definition, row, result):
     return None
 
 
-def execute(service, definition, payload, row, operation_id, checkpoint):
+def execute(service, definition, payload, row, operation_id, checkpoint, *, prepared_values=None):
     if definition.kind == 'quotation_chatter':
         from app.business.quotation_chatter import execute as execute_chatter
         return execute_chatter(service, definition.name.rsplit('.', 1)[-1], payload, row, checkpoint)
@@ -356,8 +328,9 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
         response = ctx.call('stock.backorder.confirmation', 'process' if choice == 'create' else 'process_cancel_backorder', [[wizard_id]], {'context': context})
         checkpoint('backorder_processed', {'model': model, 'id': result_id, 'response': response})
         pending = wizard_result(service, definition, row, response)
-        if pending:
-            return pending
+        if pending or response is not True:
+            return stock.uncertain(definition)
+        execution = source['execution']
     elif kind in ('stock_create', 'stock_update'):
         prepared = prepare(service, definition, payload, row)
         values = prepared['values']
@@ -419,6 +392,10 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
         qty_field = 'quantity' if 'quantity' in line_schema else 'qty_done' if 'qty_done' in line_schema else None
         if not qty_field:
             raise Unsupported('Chưa xác định trường số lượng thực hiện.')
+        remaining = (prepared_values or {}).get('remaining', {})
+        execution = {'lines': [], 'previous': row.get('backorder_ids', []),
+                     'choice': opts.get('backorder') if remaining else None,
+                     'remaining': stock.expected_moves(service, remaining)}
         for item in payload['lines']:
             values = {qty_field: item['quantity']}
             if 'picked' in line_schema:
@@ -434,17 +411,25 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
                     'product_uom_id': identity(move['product_uom']), 'location_id': identity(move['location_id']),
                     'location_dest_id': identity(move['location_dest_id']), 'company_id': service.company_id})
                 line_id = ctx.call('stock.move.line', 'create', [values])
+            prior = service.snapshot.get(('stock.move.line', line_id), {}).get('values', values)
+            execution['lines'].append({'id': line_id, 'quantity': item['quantity'], 'lot_id': item.get('lot_id'),
+                                       'move_id': identity(prior['move_id']), 'unit': identity(prior['product_uom_id'])})
             checkpoint('execution_line_saved', {'model': 'stock.move.line', 'id': line_id, 'picking_id': result_id})
         response = ctx.call(model, 'button_validate', [[result_id]])
         checkpoint('validation_returned', {'model': model, 'id': result_id, 'response': response})
         pending = wizard_result(service, definition, row, response)
         if pending:
-            # A backorder choice was explicitly previewed. Never select an unknown wizard.
-            if response.get('res_model') != 'stock.backorder.confirmation':
-                return pending
+            if response.get('res_model') != 'stock.backorder.confirmation' or not execution['choice']:
+                return stock.uncertain(definition)
+            if not stock.lines_match(service, result_id, execution):
+                return stock.uncertain(definition)
+            snapshot = stock.after_write_snapshot(service)
             return dict(pending, continuation={'kind': 'backorder', 'picking_id': result_id,
-                        'wizard_id': response.get('res_id'), 'choice': opts['backorder']},
+                        'wizard_id': response.get('res_id'), 'choice': opts['backorder'],
+                        'snapshot': snapshot, 'execution': execution},
                         message='Số lượng thực hiện đã lưu. Odoo yêu cầu xác nhận bước xử lý phần còn lại; cần bản xác nhận mới.')
+        if response is not True:
+            return stock.uncertain(definition)
     elif kind == 'return':
         values = {'picking_id': result_id, 'product_return_moves': [(0, 0, {
             'move_id': item['move_id'], 'product_id': identity(service.record('stock.move', item['move_id'], ['product_id'])['product_id']), 'quantity': item['quantity']}) for item in payload['lines']]}
@@ -455,7 +440,7 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
         checkpoint('return_wizard_created', {'model': 'stock.return.picking', 'id': wizard, 'picking_id': result_id})
         response = ctx.call('stock.return.picking', 'action_create_returns', [[wizard]], {'context': context})
         if not isinstance(response, dict) or response.get('res_model') != 'stock.picking' or not response.get('res_id'):
-            raise BusinessError('Chưa xác minh được phiếu trả hàng đã tạo; không tự tạo lại.')
+            return stock.uncertain(definition)
         result_id = response['res_id']
         checkpoint('return_created', {'model': 'stock.picking', 'id': result_id})
     elif kind == 'inventory':
@@ -476,7 +461,7 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
     elif kind == 'note':
         model = LOOKUPS[payload['target_kind']]
         result_id = payload['target_id']
-        kwargs = build_note_message_kwargs(opts, subtype_xmlid='mail.mt_note', include_autofollow=False, escape_plain=True)
+        kwargs = build_note_message_kwargs(opts, subtype_xmlid='mail.mt_note', include_autofollow=False, escape_plain=False)
         message_id = ctx.call(model, 'message_post', [[result_id]], kwargs)
         checkpoint('note_posted', {'model': 'mail.message', 'id': message_id})
         message = service.record('mail.message', message_id, ['model', 'res_id', 'body'])
@@ -488,6 +473,11 @@ def execute(service, definition, payload, row, operation_id, checkpoint):
     else:
         raise Unsupported('Adapter chưa có bước thực thi.')
     record = service.readback(model, result_id)
+    if kind in ('validate', 'backorder'):
+        if not stock.verify_delivery(service, result_id, execution, record):
+            return stock.uncertain(definition, record)
+    if kind == 'return' and not stock.verify_return(service, result_id, payload):
+        return stock.uncertain(definition, record)
     if kind == 'convert' and record.get('type') != 'opportunity':
         return {'status': 'check_required', 'action': definition.name, 'record': record, 'message': 'Chưa xác minh lead đã chuyển thành cơ hội; kiểm tra Odoo, không tự gọi lại.'}
     if kind == 'lost' and (record.get('active') or record.get('probability') != 0):

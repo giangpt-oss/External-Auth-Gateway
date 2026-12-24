@@ -103,17 +103,46 @@ def test_reply_to_pdf_message_id_reaches_agent(monkeypatch):
     assert captured[0]['reply_to_text'] == 'Báo giá S00179'
 
 
-def test_optional_callback_acknowledges_before_queue_and_stays_private():
-    sf, telegram, service, _ = setup_queue()
+def test_optional_callback_acknowledges_before_queue_and_stays_private(monkeypatch):
+    sf, telegram, service, worker = setup_queue()
+    service.ingest_update({'update_id': 501, 'message': {
+        'chat': {'id': 101, 'type': 'private'},
+        'from': {'id': 101, 'is_bot': False}, 'text': 'xem menu tùy chọn'}})
+    class Response:
+        status_code = 200
+        def json(self):
+            return {**_optional_response(), 'request_id': 'tg-501'}
+    monkeypatch.setattr('app.telegram.worker.httpx.post', lambda *_args, **_kwargs: Response())
+    assert worker.process_pending_once() == 1
+    # A restart must retain provenance in the Gateway database.
+    service = TelegramService(sf, telegram, 'TestBot', 'secret', enable_ai_forwarding=True)
+    worker._executor.shutdown(wait=True)
+    worker = TelegramAIWorker(worker.settings, sf, telegram)
     callback = {'update_id': 502, 'callback_query': {
         'id': 'callback-1', 'data': 'qskip:' + 'a' * 24,
         'from': {'id': 101, 'is_bot': False},
-        'message': {'message_id': 44, 'chat': {'id': 101, 'type': 'private'}}}}
+        'message': {'message_id': 901, 'chat': {'id': 101, 'type': 'private'}}}}
     assert service.ingest_update(callback)['status'] == 'ok'
-    assert telegram.events[0][0] == 'answer'
+    assert next(event for event in telegram.events if event[0] == 'answer')[1] == 'callback-1'
     with sf() as db:
         row = db.query(TelegramUpdate).filter_by(update_id=502).one()
-        assert json.loads(row.payload)['message']['text'] == '/quote_skip ' + 'a' * 24
+        payload = json.loads(row.payload)
+        assert payload['message']['text'] == '/quote_skip ' + 'a' * 24
+        assert payload['_verified_event']['source_request_id'] == 'tg-501'
+        assert payload['_verified_event']['message_id'] == 901
+    forwarded = []
+    class ClickResponse:
+        status_code = 200
+        def json(self):
+            return {'request_id': 'tg-502', 'messages': ['Đã chuyển tới bản tổng hợp.'],
+                    'telegram_binding_id': 'bind-sale'}
+    def forward_click(*_args, **kwargs):
+        forwarded.append(kwargs['json'])
+        return ClickResponse()
+    monkeypatch.setattr('app.telegram.worker.httpx.post', forward_click)
+    assert worker.process_pending_once() == 1
+    assert forwarded[0]['verified_event'] == payload['_verified_event']
+    assert forwarded[0]['text'] == '/quote_skip ' + 'a' * 24
     wrong = {**callback, 'update_id': 503, 'callback_query': {
         **callback['callback_query'], 'from': {'id': 202, 'is_bot': False}}}
     assert service.ingest_update(wrong)['status'] == 'ignored'
@@ -123,7 +152,36 @@ def test_optional_callback_acknowledges_before_queue_and_stays_private():
 
 def _optional_response():
     return {'messages': ['Đã đủ dữ kiện. Chọn các mục tùy chọn.'],
-            'inline_buttons': {'0': [[{'text': 'Bỏ qua', 'callback_data': 'qskip:' + 'a' * 24}]]}}
+            'inline_buttons': {'0': [[{'text': 'Bỏ qua', 'callback_data': 'qskip:' + 'a' * 24}]]},
+            'telegram_binding_id': 'bind-sale'}
+
+
+def test_pre_upgrade_progress_menu_is_still_verifiable():
+    sf, telegram, service, worker = setup_queue()
+    with sf() as db:
+        db.add(TelegramUpdate(update_id=637, user_id=1, status='processed', attempts=1,
+            delivery_status='delivered', delivery_index=1,
+            payload=json.dumps({'update_id': 637, 'message': {
+                'chat': {'id': 101, 'type': 'private'}, 'from': {'id': 101},
+                'text': 'xem menu tùy chọn'}, '_progress_message_id': 947}),
+            ai_response=json.dumps(_optional_response(), ensure_ascii=False),
+            delivery_chunks=json.dumps([{'type': 'inline', 'text': 'menu',
+                'inline_keyboard': _optional_response()['inline_buttons']['0']}], ensure_ascii=False)))
+        db.commit()
+    callback = {'update_id': 638, 'callback_query': {
+        'id': 'legacy-click', 'data': 'qskip:' + 'a' * 24,
+        'from': {'id': 101, 'is_bot': False},
+        'message': {'message_id': 947, 'chat': {'id': 101, 'type': 'private'}}}}
+    assert service.ingest_update(callback)['status'] == 'ok'
+    with sf() as db:
+        event = json.loads(db.query(TelegramUpdate).filter_by(update_id=638).one().payload)['_verified_event']
+    assert event['source_request_id'] == 'tg-637'
+    assert event['command'] == 'quote_skip'
+    stale = {**callback, 'update_id': 639, 'callback_query': {
+        **callback['callback_query'], 'id': 'stale-click',
+        'message': {'message_id': 948, 'chat': {'id': 101, 'type': 'private'}}}}
+    assert service.ingest_update(stale)['status'] == 'ignored'
+    worker._executor.shutdown(wait=True)
 
 
 def test_optional_menu_inline_chunk_edits_wait_without_artifact_lookup(monkeypatch):

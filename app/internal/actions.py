@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from app.google.account_resolver import GoogleAccountResolver
 from app.models import ActionOperation, User
@@ -28,6 +28,15 @@ class UserActionRequest(BaseModel):
     telegram_binding_id: str
     action: str
     arguments: dict[str, Any] = {}
+    google_account_id: StrictInt | None = None
+    google_selection_version: StrictInt | None = None
+
+
+def _completed_response(op: ActionOperation) -> dict[str, Any]:
+    # Google results may contain private mail, files or meeting details.
+    if op.action.startswith(("calendar.", "gmail.", "workspace.")) or not op.result_json:
+        return {"status": "completed"}
+    return json.loads(op.result_json)
 
 
 @router.post("/users/{user_id}/actions")
@@ -77,7 +86,21 @@ def execute_user_action(
         # Xác minh tài khoản Odoo trước khi cấp quyền thực thi action
         dependencies._verify_odoo_account(odoo_svc, user.odoo_uid, secret)
 
-        g_conn = GoogleAccountResolver.get_active_account(db, user_id)
+        pin = None
+        if req.action.startswith(("calendar.", "gmail.", "workspace.")):
+            # Signed Workspace previews also carry a pin checked in WorkspaceService.execute.
+            if not req.action.startswith("workspace.") and (
+                not req.google_account_id or not req.google_selection_version
+            ):
+                return {"status": "ACCOUNT_CHANGED", "message": "Thiếu tài khoản hoặc phiên bản. Hãy xem lại thao tác Google."}
+            try:
+                pin = SelectionManager.admit(db, user_id, account_id=req.google_account_id,
+                                             expected_version=req.google_selection_version)
+            except SwitchLockError as exc:
+                return {"status": exc.code, "message": f"{exc.message} Hãy kiểm tra kết nối và xem lại thao tác."}
+            g_conn = GoogleAccountResolver.get_account(db, user_id, pin.account_id)
+        else:
+            g_conn = GoogleAccountResolver.get_active_account(db, user_id)
         g_status = g_conn.status if g_conn else "disconnected"
         g_scopes = g_conn.scopes.split() if g_conn and g_conn.scopes else []
 
@@ -116,6 +139,8 @@ def execute_user_action(
         # 3. Idempotency & Concurrency check with ActionOperation
         args = req.arguments or {}
         payload_data = {"action": req.action, "arguments": args}
+        if pin:
+            payload_data.update(google_account_id=pin.account_id, google_selection_version=pin.selection_version)
         payload_hash = hashlib.sha256(json.dumps(payload_data, sort_keys=True).encode("utf-8")).hexdigest()
 
         op = db.query(ActionOperation).filter_by(user_id=user_id, operation_id=req.operation_id).first()
@@ -128,7 +153,7 @@ def execute_user_action(
                     detail={"code": "PAYLOAD_MISMATCH", "message": f"operation_id '{req.operation_id}' đã tồn tại với tham số khác."},
                 )
             if op.status == "completed":
-                return json.loads(op.result_json) if op.result_json else {"status": "completed"}
+                return _completed_response(op)
             if op.status == "in_progress":
                 created_at = op.created_at
                 is_expired = False
@@ -148,7 +173,7 @@ def execute_user_action(
                     db.commit()
                     db.refresh(op)
                     if op.status == "completed":
-                        return json.loads(op.result_json) if op.result_json else {"status": "completed"}
+                        return _completed_response(op)
                     return {"status": "UNKNOWN_RESULT", "message": message}
                 return {"status": "IN_PROGRESS", "message": "Thao tác đang được thực thi bởi một tiến trình khác."}
             if op.status == "unknown_result":
@@ -160,10 +185,7 @@ def execute_user_action(
 
         # Tạo bản ghi atomic claim, xử lý race condition nếu hai request cùng operation_id insert đồng thời
         from sqlalchemy.exc import IntegrityError
-        pin = None
         try:
-            if req.action.startswith(("calendar.", "gmail.", "workspace.")):
-                pin = SelectionManager.admit(db, user_id, account_id=g_conn.id if g_conn else None)
             op = ActionOperation(
                 operation_id=req.operation_id,
                 user_id=user_id,
@@ -180,19 +202,21 @@ def execute_user_action(
                 db.add(QuoteExecutionJob(operation_id=req.operation_id, user_id=user_id, tenant=user.tenant,
                     database=user.database, scope_json=json.dumps(scope), payload_json=json.dumps(args, ensure_ascii=False)))
             db.commit()
-        except SwitchLockError as exc:
-            return {"status": exc.code, "message": exc.message}
         except IntegrityError as err:
             db.rollback()
             op = db.query(ActionOperation).filter_by(user_id=user_id, operation_id=req.operation_id).first()
+            if not op:
+                raise
             if op:
+                if op.telegram_binding_id != req.telegram_binding_id:
+                    raise HTTPException(403, "Thao tác thuộc phiên liên kết khác.") from err
                 if op.payload_hash != payload_hash:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail={"code": "PAYLOAD_MISMATCH", "message": f"operation_id '{req.operation_id}' đã tồn tại với tham số khác."},
                     ) from err
                 if op.status == "completed":
-                    return json.loads(op.result_json) if op.result_json else {"status": "completed"}
+                    return _completed_response(op)
                 if op.status == "in_progress":
                     return {"status": "IN_PROGRESS", "message": "Thao tác đang được thực thi bởi một tiến trình khác."}
                 if op.status == "unknown_result":
@@ -574,7 +598,16 @@ def get_user_action_status(
             action_perm_map.update({f"workspace.{name}.write": f"workspace.{name}.write" for name in SERVICES})
             if op.action in action_perm_map:
                 needed_perm = action_perm_map[op.action]
-                g_conn = GoogleAccountResolver.get_active_account(db, user_id)
+                if op.action.startswith(("calendar.", "gmail.", "workspace.")):
+                    if not op.google_account_id:
+                        raise HTTPException(403, detail={"code": "ACCOUNT_CHANGED"})
+                    try:
+                        pin = SelectionManager.admit(db, user_id, account_id=op.google_account_id)
+                    except SwitchLockError as exc:
+                        raise HTTPException(403, detail={"code": exc.code}) from exc
+                    g_conn = GoogleAccountResolver.get_account(db, user_id, pin.account_id)
+                else:
+                    g_conn = GoogleAccountResolver.get_active_account(db, user_id)
                 g_status = g_conn.status if g_conn else "disconnected"
                 g_scopes = g_conn.scopes.split() if g_conn and g_conn.scopes else []
 
@@ -616,6 +649,9 @@ def get_user_action_status(
                 ).update(updates, synchronize_session=False)
                 db.commit()
                 db.refresh(op)
+
+        if op.action.startswith(("calendar.", "gmail.", "workspace.")):
+            return {"operation_id": operation_id, "action": op.action, "status": op.status, "result": None}
 
         # Trích xuất result nếu có
         res_data = None

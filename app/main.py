@@ -1,9 +1,8 @@
 import logging
+import re
 from contextlib import asynccontextmanager
 from threading import Lock
 from urllib.parse import urlsplit
-
-logger = logging.getLogger(__name__)
 
 from fastapi import Depends, FastAPI, status
 from fastapi.responses import JSONResponse
@@ -13,8 +12,41 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db import init_db
 
+logger = logging.getLogger(__name__)
+_BOT_TOKEN_LOG_RE = re.compile(r"/bot[^/\s]+/")
+
+
+class _RedactSecretsFilter(logging.Filter):
+    """Prevent Telegram bot tokens embedded in Bot API URLs from appearing in logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "/bot" in record.msg:
+            record.msg = _BOT_TOKEN_LOG_RE.sub("/bot<REDACTED>/", record.msg)
+        if record.args:
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    _BOT_TOKEN_LOG_RE.sub("/bot<REDACTED>/", a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+            elif isinstance(record.args, dict):
+                record.args = {
+                    k: (_BOT_TOKEN_LOG_RE.sub("/bot<REDACTED>/", v) if isinstance(v, str) else v)
+                    for k, v in record.args.items()
+                }
+        return True
+
+
+def _configure_safe_http_logging() -> None:
+    for name in ("httpx", "httpcore"):
+        http_logger = logging.getLogger(name)
+        if http_logger.level == logging.NOTSET or http_logger.level < logging.WARNING:
+            http_logger.setLevel(logging.WARNING)
+        if not any(isinstance(f, _RedactSecretsFilter) for f in http_logger.filters):
+            http_logger.addFilter(_RedactSecretsFilter())
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    _configure_safe_http_logging()
     if settings is None:
         settings = Settings()
 

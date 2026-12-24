@@ -18,7 +18,7 @@ from app.business.service import BusinessError, BusinessService
 from app.models import ActionOperation, TelegramConnection, User
 from app.odoo.client import OdooAccessError, OdooError, OdooNetworkError
 from app.reporting.schemas import TelegramScope
-from app.telegram.client import TelegramClient
+from app.telegram.client import TelegramClient, TelegramDeliveryUnknownError
 
 logger = logging.getLogger(__name__)
 
@@ -186,23 +186,39 @@ class PurchaseStudioApproval:
             raise OdooAccessError("Đơn mua chưa được phê duyệt đủ các bước trên Odoo.")
         return state
 
+    def _rule_approver_uids(self, rule: dict[str, Any]) -> list[int]:
+        uids: set[int] = set()
+        for uid in rule.get("approver_ids") or []:
+            if type(uid) is int:
+                uids.add(uid)
+        group = rule.get("approval_group_id")
+        gid = group[0] if isinstance(group, list | tuple) and group else group
+        if type(gid) is int:
+            try:
+                gfields = self.ctx.read_fields("res.groups")
+                rel = next((name for name in ("user_ids", "users") if name in gfields), "users")
+                groups = self._call("res.groups", "read", [[gid]], fields=[rel])
+                if groups:
+                    uids.update(u for u in (groups[0].get(rel) or []) if type(u) is int)
+            except OdooError:
+                pass
+        return sorted(uids)
+
+    def active_approver_uids(self, state: dict[str, Any]) -> list[int]:
+        """Return approver UIDs for ONLY the next pending Studio rule in sequence order."""
+        ordered_rules = sorted(state.get("rules") or [], key=lambda r: (r.get("sequence", 0) or 0, r.get("id", 0)))
+        decided_ids = {e["rule_id"][0] for e in state.get("entries") or [] if e.get("rule_id")}
+        pending_rules = [r for r in ordered_rules if r["id"] not in decided_ids]
+        if not pending_rules:
+            return []
+        return self._rule_approver_uids(pending_rules[0])
+
     def approver_uids(self, state: dict[str, Any]) -> list[int]:
         approved = {e["rule_id"][0] for e in state.get("entries") or [] if e.get("approved") is True}
         remaining = [r for r in state.get("rules") or [] if r["id"] not in approved] or (state.get("rules") or [])
         uids: set[int] = set()
         for rule in remaining:
-            for uid in rule.get("approver_ids") or []:
-                if type(uid) is int:
-                    uids.add(uid)
-            group = rule.get("approval_group_id")
-            gid = group[0] if isinstance(group, (list, tuple)) and group else group
-            if type(gid) is int:
-                try:
-                    groups = self._call("res.groups", "read", [[gid]], fields=["users"])
-                    if groups:
-                        uids.update(u for u in (groups[0].get("users") or []) if type(u) is int)
-                except OdooError:
-                    pass
+            uids.update(self._rule_approver_uids(rule))
         return sorted(uids)
 
     def request(self, record_id: int) -> dict[str, Any]:
@@ -314,10 +330,15 @@ def requester_po_keyboard(token: str) -> list[list[dict[str, str]]]:
 
 
 def approver_po_keyboard(token: str) -> list[list[dict[str, str]]]:
-    return [[
-        {"text": "Xác nhận duyệt", "callback_data": f"pgrant:{token}"},
-        {"text": "Yêu cầu chỉnh sửa", "callback_data": f"pfeed:{token}"},
-    ]]
+    return [
+        [
+            {"text": "Xác nhận duyệt", "callback_data": f"pgrant:{token}"},
+            {"text": "Từ chối", "callback_data": f"prej:{token}"},
+        ],
+        [
+            {"text": "Yêu cầu chỉnh sửa", "callback_data": f"pfeed:{token}"},
+        ],
+    ]
 
 
 def _load_valid_token(
@@ -678,24 +699,29 @@ def send_requester_approval_prompt(
             )
             try:
                 filename, pdf_bytes = render_purchase_pdf(ctx, record)
-                client.send_document(
+                sent = client.send_document(
                     scope.chat_id,
                     filename,
                     pdf_bytes,
                     caption=caption,
                     inline_keyboard=requester_po_keyboard(token),
                 )
+            except TelegramDeliveryUnknownError:
+                raise
             except Exception as pdf_exc:
                 logger.warning("Could not render/send PO PDF for %s (%s); falling back to text prompt", order_name, type(pdf_exc).__name__)
                 msg = (
                     f"📋 Bạn có muốn xác nhận & gửi phê duyệt cho đơn mua {order_name} không?\n"
                     f"Bấm nút bên dưới để chuyển đơn mua lên bước phê duyệt trên Odoo."
                 )
-                client.send_message(
+                sent = client.send_message(
                     scope.chat_id,
                     msg,
                     inline_keyboard=requester_po_keyboard(token),
                 )
+            from app.telegram.results import remember
+            remember(sf, scope.chat_id, scope.telegram_binding_id, "po-" + token, sent,
+                     {"inline_keyboard": requester_po_keyboard(token)})
             return token
         except Exception as exc:
             logger.warning("Could not send PO requester approval prompt: %s", type(exc).__name__)
@@ -712,12 +738,20 @@ def _notify_po_approvers(
     refreshed: dict[str, Any],
     company_id: int,
     target_uids: list[int],
+    requester_user_id: int | None = None,
+    requester_chat_id: int | None = None,
+    requester_binding_id: str | None = None,
+    prefix: str | None = None,
 ) -> int:
     """Issue approver tokens and deliver PDF + [Xác nhận duyệt]/[Từ chối] buttons via Telegram."""
     delivered_count = 0
     if not settings.TELEGRAM_BOT_TOKEN or not target_uids:
         return 0
     po_name = str(refreshed.get("name") or refreshed.get("id"))
+    req_uid = user_id if requester_user_id is None else requester_user_id
+    req_chat = scope.chat_id if requester_chat_id is None else requester_chat_id
+    req_bind = scope.telegram_binding_id if requester_binding_id is None else requester_binding_id
+    summary_prefix = prefix or f"📋 Yêu cầu phê duyệt đơn mua {po_name} từ {ctx.user.name}."
     client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
     pdf_pair: tuple[str, bytes] | None = None
     try:
@@ -743,6 +777,14 @@ def _notify_po_approvers(
             continue
         appr_token = secrets.token_hex(12)
         with sf() as db:
+            db.query(PurchaseApprovalToken).filter_by(
+                role="approver",
+                user_id=approver_user.id,
+                tenant=ctx.user.tenant,
+                database=ctx.user.database,
+                order_id=refreshed["id"],
+                active=1,
+            ).update({"active": 0})
             db.add(
                 PurchaseApprovalToken(
                     token=appr_token,
@@ -755,9 +797,9 @@ def _notify_po_approvers(
                     order_id=refreshed["id"],
                     order_name=po_name,
                     company_id=company_id,
-                    requester_user_id=user_id,
-                    requester_chat_id=scope.chat_id,
-                    requester_binding_id=scope.telegram_binding_id,
+                    requester_user_id=req_uid,
+                    requester_chat_id=req_chat,
+                    requester_binding_id=req_bind,
                     active=1,
                     created_at=time.time(),
                 )
@@ -775,10 +817,10 @@ def _notify_po_approvers(
         try:
             text = _format_po_summary(
                 refreshed,
-                prefix=f"📋 Yêu cầu phê duyệt đơn mua {po_name} từ {ctx.user.name}.",
+                prefix=summary_prefix,
             )
             if pdf_pair:
-                client.send_document(
+                sent = client.send_document(
                     tg_conn.private_chat_id,
                     pdf_pair[0],
                     pdf_pair[1],
@@ -786,11 +828,14 @@ def _notify_po_approvers(
                     inline_keyboard=approver_po_keyboard(appr_token),
                 )
             else:
-                client.send_message(
+                sent = client.send_message(
                     tg_conn.private_chat_id,
                     text,
                     inline_keyboard=approver_po_keyboard(appr_token),
                 )
+            from app.telegram.results import remember
+            remember(sf, tg_conn.private_chat_id, tg_conn.binding_id, "po-" + appr_token, sent,
+                     {"inline_keyboard": approver_po_keyboard(appr_token)})
             delivered_count += 1
         except Exception as exc:
             logger.warning("Could not notify PO approver %s: %s", approver_user.id, type(exc).__name__)
@@ -868,7 +913,7 @@ def submit_purchase_approval(
             ).update({"active": 0})
             db.commit()
 
-        approver_uids = studio_adapter.approver_uids(requested_state)
+        approver_uids = studio_adapter.active_approver_uids(requested_state)
         approver_names: list[str] = []
         if approver_uids:
             try:
@@ -1010,7 +1055,24 @@ def decide_purchase_approval(
                 db.query(PurchaseApprovalToken).filter_by(
                     tenant=ctx.user.tenant, database=ctx.user.database, order_id=row.order_id, active=1,
                 ).update({"active": 0})
+            else:
+                db.query(PurchaseApprovalToken).filter_by(
+                    role="approver", tenant=ctx.user.tenant, database=ctx.user.database, order_id=row.order_id, active=1,
+                ).update({"active": 0})
             db.commit()
+
+        next_delivered = 0
+        if decision == "approve" and updated_state["status"] == "pending":
+            next_uids = studio_adapter.active_approver_uids(updated_state)
+            if next_uids:
+                next_delivered = _notify_po_approvers(
+                    sf, ctx, settings=settings, user_id=user_id, scope=scope,
+                    refreshed=refreshed, company_id=row.company_id, target_uids=next_uids,
+                    requester_user_id=row.requester_user_id,
+                    requester_chat_id=row.requester_chat_id,
+                    requester_binding_id=row.requester_binding_id,
+                    prefix=f"📋 Yêu cầu phê duyệt cấp tiếp theo cho đơn mua {po_name} (cấp trước {ctx.user.name} đã phê duyệt).",
+                )
 
         if settings.TELEGRAM_BOT_TOKEN and row.requester_chat_id and row.requester_chat_id != scope.chat_id:
             try:
@@ -1022,7 +1084,12 @@ def decide_purchase_approval(
                 if connection:
                     client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
                     verb = "✅ đã phê duyệt" if decision == "approve" else "❌ đã từ chối"
-                    extra = " (Đã đủ điều kiện xác nhận đơn mua trên Odoo)" if updated_state["status"] == "approved" else ""
+                    if decision == "approve" and updated_state["status"] == "approved":
+                        extra = " (Đã phê duyệt đủ các cấp — đủ điều kiện xác nhận đơn mua trên Odoo)"
+                    elif decision == "approve" and updated_state["status"] == "pending":
+                        extra = " (Đã ghi nhận bước hiện tại; đang chờ cấp duyệt tiếp theo)"
+                    else:
+                        extra = ""
                     client.send_message(
                         row.requester_chat_id,
                         f"Cấp trên {ctx.user.name} {verb} đơn mua {po_name}{extra}.\n{po_url}",
@@ -1035,7 +1102,12 @@ def decide_purchase_approval(
         elif updated_state["status"] == "approved":
             final_result = {"status": "completed", "operation_id": op_id, "message": f"Đã phê duyệt đơn mua {po_name} (đủ các bước duyệt).", "record": refreshed}
         else:
-            final_result = {"status": "completed", "operation_id": op_id, "message": f"Đã ghi nhận phê duyệt của bạn cho đơn mua {po_name}. Đang chờ cấp duyệt còn lại.", "record": refreshed}
+            next_note = (
+                f" Đã gửi yêu cầu duyệt tới {next_delivered} người duyệt cấp tiếp theo qua Telegram."
+                if next_delivered
+                else " Đang chờ cấp duyệt tiếp theo trên Odoo."
+            )
+            final_result = {"status": "completed", "operation_id": op_id, "message": f"Đã ghi nhận phê duyệt của bạn cho đơn mua {po_name}.{next_note}", "record": refreshed}
         _finish_token_operation(sf, user_id, op_id, status="completed", result=final_result)
         return final_result
 
@@ -1175,6 +1247,10 @@ def submit_purchase_feedback(
     po_url = f"{ctx.user.tenant.rstrip('/')}/web#id={row.order_id}&model=purchase.order&view_type=form"
     try:
         ctx.selected_companies([row.company_id])
+        current_rows = ctx.call("purchase.order", "read", [[row.order_id]], {"fields": ["state"]}) or []
+        if current_rows and current_rows[0].get("state") == "to approve":
+            ctx.call("purchase.order", "button_cancel", [[row.order_id]])
+            ctx.call("purchase.order", "button_draft", [[row.order_id]])
         ctx.call(
             "purchase.order",
             "message_post",
@@ -1182,7 +1258,7 @@ def submit_purchase_feedback(
             {"body": f"Yêu cầu chỉnh sửa từ {ctx.user.name}: {clean_feedback}"},
         )
     except OdooError as exc:
-        logger.warning("Could not post PO feedback chatter note: %s", type(exc).__name__)
+        logger.warning("Could not reset/post PO feedback chatter note: %s", type(exc).__name__)
 
     with sf() as db:
         db.query(PurchaseApprovalToken).filter_by(token=row.token).update({"active": 0})
@@ -1236,13 +1312,16 @@ def submit_purchase_feedback(
                     )
                     db.commit()
                 client = TelegramClient(settings.TELEGRAM_BOT_TOKEN)
-                client.send_message(
+                sent = client.send_message(
                     row.requester_chat_id,
                     f"📝 Cấp trên {ctx.user.name} yêu cầu chỉnh sửa đơn mua {po_name}:\n"
                     f"“{clean_feedback}”\n\n"
                     f"Bấm Chỉnh sửa bên dưới để cập nhật đơn mua và gửi duyệt lại.\n{po_url}",
                     inline_keyboard=requester_po_keyboard(new_req_token),
                 )
+                from app.telegram.results import remember
+                remember(sf, row.requester_chat_id, row.requester_binding_id, "po-" + new_req_token, sent,
+                         {"inline_keyboard": requester_po_keyboard(new_req_token)})
                 delivered = True
         except Exception as exc:
             logger.warning("Could not deliver PO feedback to requester: %s", type(exc).__name__)

@@ -3,6 +3,7 @@ import html
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
@@ -15,6 +16,27 @@ from app.telegram.client import BotBlockedError, RateLimitError, TelegramClient
 
 _logger = logging.getLogger(__name__)
 OUTBOX_SENDING_LEASE_SECONDS = 120
+
+
+def _normalize_odoo_origin(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return url.rstrip("/")
+
+
+def _client_matches_user(odoo_client: Any, user: User) -> bool:
+    client_url = getattr(odoo_client, "url", None)
+    client_db = getattr(odoo_client, "db", None)
+    if not isinstance(client_url, str) or not isinstance(client_db, str):
+        return True
+    if not client_url or not client_db:
+        return True
+    if user.tenant and _normalize_odoo_origin(user.tenant) != _normalize_odoo_origin(client_url):
+        return False
+    if user.database and user.database != client_db:
+        return False
+    return True
 
 
 def enqueue_approval_notice(
@@ -77,6 +99,7 @@ class ReminderService:
         with self.session_factory() as db:
             active_pairs = db.query(CalendarPair).filter(CalendarPair.status == "synced").all()
             seen_keys: set[str] = set()
+            skipped_tenant_users: set[int] = set()
 
             for pair in active_pairs:
                 user = db.query(User).filter_by(id=pair.user_id, active=True).first()
@@ -88,6 +111,14 @@ class ReminderService:
                 if mock_odoo_events and pair.odoo_event_id in mock_odoo_events:
                     event_data = mock_odoo_events[pair.odoo_event_id]
                 elif self.odoo_client:
+                    if not _client_matches_user(self.odoo_client, user):
+                        if user.id not in skipped_tenant_users:
+                            skipped_tenant_users.add(user.id)
+                            _logger.debug(
+                                "Skipping calendar reminder read for user %s: tenant/db mismatch with reminder Odoo client",
+                                user.id,
+                            )
+                        continue
                     cred = db.query(OdooCredential).filter_by(user_id=user.id).first()
                     if cred and cred.encrypted_secret:
                         secret = decrypt_secret(cred.encrypted_secret, self.encryption_key)

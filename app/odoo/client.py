@@ -1,5 +1,6 @@
-import enum
 import email.utils
+import enum
+import http.client
 import random
 import ssl
 import threading
@@ -92,16 +93,42 @@ class OdooExternalUserError(OdooAccessError):
 
 
 class TimeoutTransport(xmlrpc.client.SafeTransport):
-    """XML-RPC transport with configurable timeout and TLS context."""
+    """HTTPS XML-RPC transport with configurable timeout, TLS context, and strict no-retry for writes."""
 
-    def __init__(self, timeout: int = 35, context: ssl.SSLContext | None = None):
+    def __init__(self, timeout: int = 35, context: ssl.SSLContext | None = None, *, allow_retry: bool = False):
         super().__init__(context=context)
         self.timeout = timeout
+        self.allow_retry = allow_retry
 
     def make_connection(self, host: Any):
         conn = super().make_connection(host)
         conn.timeout = self.timeout
         return conn
+
+    def request(self, host, handler, request_body, verbose=False):
+        if self.allow_retry:
+            return super().request(host, handler, request_body, verbose=verbose)
+        # Non-idempotent writes must NEVER be silently retried on RemoteDisconnected.
+        return self.single_request(host, handler, request_body, verbose=verbose)
+
+
+class PlainTimeoutTransport(xmlrpc.client.Transport):
+    """HTTP XML-RPC transport with configurable timeout and strict no-retry for writes."""
+
+    def __init__(self, timeout: int = 35, *, allow_retry: bool = False):
+        super().__init__()
+        self.timeout = timeout
+        self.allow_retry = allow_retry
+
+    def make_connection(self, host: Any):
+        conn = super().make_connection(host)
+        conn.timeout = self.timeout
+        return conn
+
+    def request(self, host, handler, request_body, verbose=False):
+        if self.allow_retry:
+            return super().request(host, handler, request_body, verbose=verbose)
+        return self.single_request(host, handler, request_body, verbose=verbose)
 
 
 class OdooClient:
@@ -169,11 +196,10 @@ class OdooClient:
         endpoint = f"{self.url}/xmlrpc/2/{service}"
         if endpoint.startswith("https://"):
             context = ssl.create_default_context()
-            transport = TimeoutTransport(timeout=self.timeout, context=context)
+            transport = TimeoutTransport(timeout=self.timeout, context=context, allow_retry=False)
             return xmlrpc.client.ServerProxy(endpoint, transport=transport, allow_none=True)
         else:
-            transport = xmlrpc.client.Transport()
-            # Set default socket timeout for http
+            transport = PlainTimeoutTransport(timeout=self.timeout, allow_retry=False)
             return xmlrpc.client.ServerProxy(endpoint, transport=transport, allow_none=True)
 
     def authenticate(self, login: str, secret: str) -> int:
@@ -239,7 +265,7 @@ class OdooClient:
                             return models.execute_kw(self.db, uid, secret, model, method, args, kwargs)
                 except xmlrpc.client.ProtocolError as exc:
                     if exc.errcode != 429:
-                        raise OdooNetworkError("Odoo trả lỗi HTTP khi xử lý yêu cầu.") from exc
+                        raise OdooNetworkError(f"Odoo trả lỗi HTTP {exc.errcode} khi xử lý yêu cầu.") from exc
                     retry_after = _retry_after(exc)
                     delay = retry_after if retry_after is not None else 0.5 * (2 ** retries) + random.uniform(0, 0.2)
                     # Only safe reads may be retried; never retry an uncertain write.
@@ -248,7 +274,7 @@ class OdooClient:
                     time.sleep(delay)
                     waited += delay
                     retries += 1
-        except (TimeoutError, ConnectionError, OSError) as e:
+        except (TimeoutError, ConnectionError, OSError, http.client.HTTPException) as e:
             raise OdooNetworkError(f"Network error during Odoo call: {e}") from e
         except xmlrpc.client.Fault as e:
             fault_str = f"{getattr(e, 'faultCode', '')} {getattr(e, 'faultString', '')}"

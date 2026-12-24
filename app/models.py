@@ -273,6 +273,18 @@ class SyncIntent(Base):
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
+class TelegramResult(Base):
+    """Short-lived correlation between an actual Telegram delivery and its source turn."""
+    __tablename__ = "telegram_results"
+    chat_id = Column(BigInteger, primary_key=True)
+    message_id = Column(BigInteger, primary_key=True)
+    binding_id = Column(String(128), nullable=False)
+    request_id = Column(String(128), nullable=False)
+    choices = Column(Text, nullable=False)
+    expires = Column(BigInteger, nullable=False, index=True)
+    claimed = Column(BigInteger, nullable=True)
+
+
 class TelegramUpdate(Base):
     __tablename__ = "telegram_updates"
 

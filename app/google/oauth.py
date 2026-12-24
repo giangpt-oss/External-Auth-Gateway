@@ -40,6 +40,10 @@ class DifferentGoogleAccountError(GoogleOAuthError):
     pass
 
 
+class GoogleAccountNotFoundError(GoogleOAuthError):
+    pass
+
+
 class GoogleAuthRevokedError(GoogleOAuthError):
     pass
 
@@ -459,6 +463,8 @@ class GoogleOAuthService:
             selection = GoogleAccountResolver.lock_selection(db, user_id)
             conn = GoogleAccountResolver.resolve_for_task(db, user_id, pinned_account_id=google_account_id)
             if not conn:
+                if google_account_id is not None:
+                    raise GoogleAccountNotFoundError("Không tìm thấy tài khoản Google cần ngắt kết nối.")
                 return
 
             blockers = WorkspaceActivityTracker.get_active_blockers(db, user_id, account_id=conn.id)
@@ -475,6 +481,10 @@ class GoogleOAuthService:
             if selection and selection.active_account_id == conn.id:
                 selection.active_account_id = None
                 selection.selection_version += 1
+                selection.state = "accepting"
+                selection.draining_since = None
+                selection.target_account_id = None
+            elif selection and selection.target_account_id == conn.id:
                 selection.state = "accepting"
                 selection.draining_since = None
                 selection.target_account_id = None
@@ -495,7 +505,7 @@ class GoogleOAuthService:
             selection = GoogleAccountResolver.lock_selection(db, user_id)
             conn = GoogleAccountResolver.resolve_for_task(db, user_id, pinned_account_id=google_account_id)
             if not conn:
-                return
+                raise GoogleAccountNotFoundError("Không tìm thấy tài khoản Google cần xóa.")
 
             blockers = WorkspaceActivityTracker.get_active_blockers(db, user_id, account_id=conn.id)
             if blockers:
@@ -505,10 +515,14 @@ class GoogleOAuthService:
 
             refresh_token = self._decrypt(conn.encrypted_refresh_token)
 
-            # Clear selection if this account is active
+            # Clear selection if this account is active or targeted for switch
             if selection and selection.active_account_id == conn.id:
                 selection.active_account_id = None
                 selection.selection_version += 1
+                selection.state = "accepting"
+                selection.draining_since = None
+                selection.target_account_id = None
+            elif selection and selection.target_account_id == conn.id:
                 selection.state = "accepting"
                 selection.draining_since = None
                 selection.target_account_id = None

@@ -186,7 +186,7 @@ def test_relink_during_refresh_discards_stale_token_and_preserves_new_connection
         assert conn.connection_version >= 2
 
 
-def test_two_os_processes_coordinate_oauth_refresh_single_network_call(multi_worker_db):
+def test_two_os_processes_coordinate_oauth_refresh_single_network_call(multi_worker_db, tmp_path):
     """Spawns TWO REAL SEPARATE OS PYTHON PROCESSES that concurrently call get_valid_access_token
     against a shared database and a mock Google token HTTP endpoint.
     Proves that cross-process coordination works and only EXACTLY 1 network refresh request is dispatched.
@@ -238,6 +238,14 @@ service = GoogleOAuthService(
 )
 service.TOKEN_ENDPOINT = f"http://127.0.0.1:{{token_port}}/token"
 
+from pathlib import Path
+sync = Path(os.environ["OAUTH_TEST_SYNC"])
+(sync / worker_name).touch()
+until = time.monotonic() + 60
+while not (sync / "go").exists():
+    if time.monotonic() > until:
+        raise RuntimeError("Timed out waiting for peer")
+    time.sleep(0.01)
 token = service.get_valid_access_token(1, force_refresh=True)
 print(f"SUCCESS:{{token}}")
 """
@@ -245,27 +253,35 @@ print(f"SUCCESS:{{token}}")
     env = os.environ.copy()
     env["PYTHONPATH"] = str(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-    # Spawn two independent OS processes
-    p1 = subprocess.Popen(
-        [sys.executable, "-c", worker_script, "fixture", str(port), "proc_1"],
-        env={**env, "STAGE3_TEST_WORKER_URL": db_url},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    p2 = subprocess.Popen(
-        [sys.executable, "-c", worker_script, "fixture", str(port), "proc_2"],
-        env={**env, "STAGE3_TEST_WORKER_URL": db_url},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-    out1, err1 = p1.communicate(timeout=15.0)
-    out2, err2 = p2.communicate(timeout=15.0)
-
-    server.shutdown()
-    server.server_close()
+    # Keep interpreter startup out of the refresh window. Both workers must race.
+    workers = []
+    try:
+        names = ("proc_1", "proc_2")
+        for name in names:
+            workers.append(subprocess.Popen(
+                [sys.executable, "-c", worker_script, "fixture", str(port), name],
+                env={**env, "STAGE3_TEST_WORKER_URL": db_url, "OAUTH_TEST_SYNC": str(tmp_path)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        p1, p2 = workers
+        until = time.monotonic() + 60
+        while not all((tmp_path / name).exists() for name in names):
+            for worker in workers:
+                if worker.poll() is not None:
+                    pytest.fail(f"Worker exited before ready: {worker.communicate()[1]}")
+            assert time.monotonic() < until, "Workers did not finish startup"
+            time.sleep(0.02)
+        (tmp_path / "go").touch()
+        out1, err1 = p1.communicate(timeout=15.0)
+        out2, err2 = p2.communicate(timeout=15.0)
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.communicate()
+        server.shutdown()
+        server.server_close()
+        server_thread.join()
 
     assert p1.returncode == 0, f"Process 1 failed: {err1}"
     assert p2.returncode == 0, f"Process 2 failed: {err2}"

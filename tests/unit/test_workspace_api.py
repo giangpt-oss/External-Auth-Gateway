@@ -79,7 +79,8 @@ def test_preview_confirm_replay_and_changed_binding(workspace_env):
         first = client.post(path + "/actions", headers=headers, json=request)
         assert first.json()["status"] == "completed"
         second = client.post(path + "/actions", headers=headers, json=request)
-        assert second.json() == first.json()
+        assert first.json()["result"]["id"] == "new-file"
+        assert second.json() == {"status": "completed"}
         assert send.call_count == 1
         status = client.get(path + "/actions/op_workspace", headers=headers, params={"telegram_user_id": 7, "chat_id": 7, "telegram_binding_id": "binding"})
         assert status.status_code == 200 and status.json()["status"] == "completed"
@@ -107,3 +108,27 @@ def test_binary_query_returns_user_bound_download_link(workspace_env):
     data = response.json()["data"]
     assert "download_url" in data
     assert "content_base64" not in data
+
+
+@pytest.mark.parametrize("forward_pin", [False, True])
+def test_signed_ticket_stays_on_preview_version(workspace_env, forward_pin):
+    from app.models import GoogleAccountSelection
+
+    client, app, uid, headers = workspace_env
+    path = f"/internal/v1/users/{uid}"
+    with patch("app.workspace.service.WorkspaceService._send") as send:
+        preview = client.post(path + "/workspace/preview", headers=headers, json={
+            "service": "drive", "method": "files.create", "body": {"name": "private-A"},
+        }).json()
+        account = preview["executing_account"]
+        with app.state.session_factory.begin() as db:
+            selection = db.query(GoogleAccountSelection).filter_by(user_id=uid).one()
+            selection.selection_version += 2
+        payload = {"operation_id": "stale-workspace", "telegram_user_id": 7, "chat_id": 7,
+                   "telegram_binding_id": "binding", "action": "workspace.drive.write",
+                   "arguments": preview["arguments"]}
+        if forward_pin:
+            payload.update(google_account_id=account["id"], google_selection_version=account["selection_version"])
+        response = client.post(path + "/actions", headers=headers, json=payload)
+        send.assert_not_called()
+        assert response.json()["status"] == "ACCOUNT_CHANGED"

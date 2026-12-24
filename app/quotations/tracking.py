@@ -1,7 +1,7 @@
 """Local quotation identity. Business fields are never used as new tracking markers."""
 import time
 
-from sqlalchemy import Column, Float, Integer, String
+from sqlalchemy import Column, Float, Integer, String, Text
 
 from app.models import Base
 from app.odoo.client import OdooAccessError
@@ -16,6 +16,13 @@ class QuotationRecordLink(Base):
     order_id = Column(Integer, nullable=True)
     company_id = Column(Integer, nullable=True)
     created_at = Column(Float, nullable=False, default=time.time)
+    confirmed_snapshot_json = Column(Text, nullable=True)
+    reconciliation_status = Column(String(32), nullable=True)
+    reconciliation_diff_json = Column(Text, nullable=True)
+    reconciliation_actual_json = Column(Text, nullable=True)
+    reconciliation_order_version = Column(String(128), nullable=True)
+    reconciliation_accepted_by = Column(Integer, nullable=True)
+    reconciliation_accepted_at = Column(Float, nullable=True)
 
 
 def begin_tracking(sf, user_id, operation_id, tenant, database):
