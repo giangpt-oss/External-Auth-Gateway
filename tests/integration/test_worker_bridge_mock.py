@@ -140,7 +140,7 @@ def test_end_to_end_telegram_to_ai_agent_and_delivered(cross_app_env):
     progress, result = mock_telegram.send_message.call_args_list
     assert "Đang xử lý" in progress.args[1]
     assert "Vũ Hoàng Yến" in result.args[1]
-    args, kwargs = mock_telegram.send_message.call_args
+    args, kwargs = result.args, result.kwargs
     assert args[0] == 88888  # chat_id
     assert "Vũ Hoàng Yến" in args[1]
     assert kwargs.get("parse_mode") == ""

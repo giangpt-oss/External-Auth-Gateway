@@ -35,7 +35,11 @@ def test_callback_uses_pdf_token_and_duplicate_update_is_idempotent():
     with sf() as db:
         updates = db.query(TelegramUpdate).all()
         assert len(updates) == 1
-        assert json.loads(updates[0].payload)['message']['text'] == '/quote_edit ' + token
+        stored = json.loads(updates[0].payload)
+        assert stored['message']['text'] == '/quote_edit ' + token
+        assert stored['_verified_event']['command'] == 'quote_edit'
+        assert stored['_verified_event']['message_id'] == 44
+        assert stored['_verified_event']['binding_id'] == 'binding'
     wrong = {**callback, 'update_id': 902, 'callback_query': {
         **callback['callback_query'], 'message': {'message_id': 45,
             'chat': {'id': 7, 'type': 'private'}}}}
@@ -53,7 +57,9 @@ def test_callback_uses_pdf_token_and_duplicate_update_is_idempotent():
     with sf() as db:
         updates = db.query(TelegramUpdate).order_by(TelegramUpdate.update_id).all()
         assert len(updates) == 2
-        assert json.loads(updates[1].payload)['message']['text'] == '/quote_approve ' + token
+        stored = json.loads(updates[1].payload)
+        assert stored['message']['text'] == '/quote_approve ' + token
+        assert stored['_verified_event']['command'] == 'quote_approve'
 
 
 def test_one_approver_can_select_two_different_quotations_without_mixup():

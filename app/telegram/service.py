@@ -1,8 +1,10 @@
 import base64
 import html
 import io
+import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -16,6 +18,7 @@ from app.security import decrypt_secret, ensure_utc, generate_secure_token, hash
 from app.telegram.client import (
     CONFIRMATION_ID,
     TelegramClient,
+    _encode_option_callback,
     agent_delivery_chunks,
     normalize_agent_response,
 )
@@ -180,9 +183,10 @@ class TelegramService:
 
         from app.models import TelegramUpdate
 
+        # Never trust provenance supplied by an incoming Telegram payload.
         stored_update = {k: v for k, v in update.items() if not k.startswith("_")}
         if _event:
-            stored_update["_verified_event"] = _event
+            stored_update["_verified_event"] = {k: v for k, v in _event.items() if k != "legacy"}
         if base_cmd == "/verify":
             message_key = "message" if update.get("message") else "edited_message"
             stored_update = {**stored_update, message_key: {**message, "text": "/verify"}}
@@ -200,6 +204,17 @@ class TelegramService:
                     changed = db.query(TelegramResult).filter_by(chat_id=chat_id,
                         message_id=_event["message_id"], binding_id=_event["binding_id"],
                         claimed=None).update({"claimed": update_id})
+                    if not changed and _event.get("legacy") and db.get(TelegramResult, (chat_id, _event["message_id"])) is None:
+                        db.add(TelegramResult(
+                            chat_id=chat_id,
+                            message_id=_event["message_id"],
+                            binding_id=_event["binding_id"],
+                            request_id=_event["source_request_id"],
+                            choices="{}",
+                            expires=int(_event["expires_at"]),
+                            claimed=update_id,
+                        ))
+                        changed = 1
                     if not changed:
                         return {"status": "ok", "duplicate": True}
                 db.add(db_update)
@@ -242,6 +257,64 @@ class TelegramService:
                 )
 
         return {"status": "ok"}
+
+    @staticmethod
+    def _chunk_has_callback(chunk: dict[str, Any], callback_data: str) -> bool:
+        kind = chunk.get('type')
+        if kind == 'inline':
+            return any(button.get('callback_data') == callback_data
+                       for row in chunk.get('inline_keyboard') or [] for button in row)
+        if kind == 'confirmation':
+            return callback_data in (f"confirm:{chunk.get('confirmation_id')}",
+                                     f"cancel:{chunk.get('confirmation_id')}")
+        if kind == 'options':
+            return callback_data in {_encode_option_callback(str(label))
+                                     for label in chunk.get('option_buttons') or []}
+        return False
+
+    def _agent_button_source(self, actor_id: int, chat_id: int,
+                             message_id: int, callback_data: str) -> tuple[str, str] | None:
+        """Return the bound Agent turn that delivered this exact keyboard."""
+        from app.models import TelegramUpdate
+
+        if type(message_id) is not int or message_id <= 0:
+            return None
+        with self.session_factory() as db:
+            connection = db.query(TelegramConnection).filter_by(
+                telegram_user_id=actor_id, private_chat_id=chat_id, status='connected').first()
+            if not connection:
+                return None
+            rows = (db.query(TelegramUpdate).filter_by(
+                user_id=connection.user_id, status='processed', delivery_status='delivered')
+                .order_by(TelegramUpdate.id.desc()).yield_per(200))
+            for row in rows:
+                try:
+                    payload = json.loads(row.payload or '{}')
+                    response = json.loads(row.ai_response or '{}')
+                    chunks = json.loads(row.delivery_chunks or '[]')
+                except (ValueError, TypeError):
+                    continue
+                if (not isinstance(response, dict)
+                        or response.get('telegram_binding_id') != connection.binding_id
+                        or not isinstance(chunks, list)):
+                    continue
+                source_msg = payload.get('message') or payload.get('edited_message') or {}
+                if (source_msg.get('chat', {}).get('id') != chat_id
+                        or source_msg.get('from', {}).get('id') != actor_id):
+                    continue
+                receipts = payload.get('_button_receipts') or []
+                # Messages sent before receipt tracking can still be verified
+                # when the first result edited the saved progress message.
+                if not receipts and type(payload.get('_progress_message_id')) is int and row.delivery_index > 0:
+                    receipts = [{'chunk_index': 0, 'message_id': payload['_progress_message_id']}]
+                for receipt in receipts:
+                    index = receipt.get('chunk_index')
+                    if (receipt.get('message_id') == message_id and type(index) is int
+                            and 0 <= index < len(chunks) and row.delivery_index > index
+                            and isinstance(chunks[index], dict)
+                            and self._chunk_has_callback(chunks[index], callback_data)):
+                        return connection.binding_id, f'tg-{row.update_id}'
+        return None
 
     def _ingest_confirmation_callback(self, update: dict[str, Any]) -> dict[str, Any]:
         callback = update["callback_query"]
@@ -286,6 +359,19 @@ class TelegramService:
         if choice or opt_choice or quote_skip or purchase_btn:
             from app.telegram.results import resolve
             source = resolve(self.session_factory, chat_id, message_id, data)
+            if not source and (choice or opt_choice or quote_skip):
+                legacy = self._agent_button_source(actor["id"], chat_id, message_id, data)
+                if legacy:
+                    source = dict(
+                        binding_id=legacy[0],
+                        source_request_id=legacy[1],
+                        target=(
+                            choice.group(2) if choice
+                            else (opt_choice if opt_choice else quote_skip.group(1))
+                        ),
+                        expires_at=int(time.time()) + 3600,
+                        legacy=True,
+                    )
             if not source or (opt_choice and source["target"].lstrip().startswith("/")):
                 self.telegram_client.answer_callback_query(callback_id, "Nút không còn hiệu lực. Hãy mở lại yêu cầu.")
                 return result
@@ -353,11 +439,23 @@ class TelegramService:
                 "qreject": "/quote_reject",
             }
             should_clear_keyboard = kind in ("qappr", "qgrant", "qreject")
-            import time
             result = enqueue(cmd_map[kind][1:], dict(binding_id=quote_binding, target=qtoken,
                 source_request_id="quote-" + qtoken, expires_at=int(time.time()) + 300))
         elif purchase_btn and is_private_human:
+            from app.business.models import PurchaseApprovalToken
             kind, ptoken = purchase_btn.groups()
+            expected_role = 'requester' if kind in ('pedit', 'pappr') else 'approver'
+            with self.session_factory() as db:
+                row = db.get(PurchaseApprovalToken, ptoken)
+                connection = db.query(TelegramConnection).filter_by(
+                    user_id=row.user_id, telegram_user_id=actor['id'], private_chat_id=chat_id,
+                    binding_id=row.telegram_binding_id, status='connected').first() if row else None
+                valid = bool(row and row.role == expected_role and row.active == 1
+                             and row.chat_id == chat_id and connection)
+            if not valid:
+                if isinstance(callback_id, str) and callback_id:
+                    self.telegram_client.answer_callback_query(callback_id, 'Nút duyệt không còn hợp lệ.')
+                return {'status': 'ignored', 'reason': 'Invalid purchase button'}
             cmd_map = {
                 "pedit": "/purchase_edit",
                 "pappr": "/purchase_approve",
@@ -888,6 +986,8 @@ class TelegramService:
                 "text": text,
                 "received_at": datetime.now(UTC).isoformat(),
             }
+            if isinstance(update.get('_verified_event'), dict):
+                req_payload['verified_event'] = update['_verified_event']
             source_message = update.get('message') or update.get('edited_message') or {}
             replied = source_message.get('reply_to_message') or {}
             if type(replied.get('message_id')) is int:

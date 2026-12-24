@@ -1167,6 +1167,7 @@ class TelegramAIWorker:
 
             try:
                 edited = False
+                button_message_id = None
                 if idx == 0 and artifact is None:
                     edit_kwargs = {}
                     if isinstance(chunk, dict) and chunk.get('type') == 'confirmation':

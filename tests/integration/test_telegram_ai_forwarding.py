@@ -138,6 +138,7 @@ def test_telegram_ai_forwarding_success(temp_db_path, fernet_key):
             assert req_body["gateway_user_id"] == user_id
 
             # Verify messages sent to Telegram
+            # One early progress message, followed by the two result chunks.
             progress, first, second = mock_send.call_args_list
             assert "Đang xử lý" in progress.args[1]
             assert "Nguyễn Văn A" in first.args[1]
