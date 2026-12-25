@@ -1352,7 +1352,7 @@ def _notify_sale_approval_result(request, row, result):
 
 
 def _approval_progress(request, ctx, row, receipt, adapter):
-    """Reconcile a Telegram approval and confirm only its reviewed Odoo record."""
+    """Reconcile a Telegram internal Studio approval without confirming the sale order."""
     sf = request.app.state.session_factory
     order = _read_order_for_token(ctx, row.order_id, row.company_id)
     if order['state'] in ('sale', 'done'):
@@ -1362,16 +1362,19 @@ def _approval_progress(request, ctx, row, receipt, adapter):
             db.query(QuoteApprovalDelivery).filter_by(token=receipt.token).update({'status': 'confirmed'})
             db.commit()
         return {'status': 'approved', 'message':
-                f"Báo giá {order['name']} đã được phê duyệt và chuyển thành đơn bán hàng."}
+                f"Báo giá {order['name']} đã được phê duyệt nội bộ và đã được xác nhận thành đơn bán hàng trên Odoo."}
     if order['state'] not in ('draft', 'sent') or _order_version(order) != receipt.version:
         return {'status': 'stale', 'message':
-                f"Nội dung báo giá {order['name']} đã thay đổi; không dùng quyết định từ PDF cũ để xác nhận đơn bán."}
+                f"Nội dung báo giá {order['name']} đã thay đổi; không dùng quyết định từ PDF cũ."}
     if receipt.status == 'confirmed':
         return {'status': 'confirm_unknown', 'message':
                 f"Chưa đọc được trạng thái đơn bán của {order['name']} dù đã có dấu hoàn tất; cần đối soát Odoo."}
     if receipt.status == 'approved_pending':
         return {'status': 'approved_pending', 'message':
                 f"Đã phê duyệt bước hiện tại của {order['name']}; Odoo còn bước duyệt tiếp theo."}
+    if receipt.status == 'approved':
+        return {'status': 'approved', 'message':
+                f"Báo giá {order['name']} đã được phê duyệt nội bộ (chưa tự động xác nhận đơn bán trên Odoo)."}
     state = adapter.inspect(order['id'])
     own_entry = any(e.get('rule_id', [None])[0] == receipt.rule_id and e.get('approved') is True
                     for e in state.get('entries') or [])
@@ -1408,47 +1411,10 @@ def _approval_progress(request, ctx, row, receipt, adapter):
                     f"Đã phê duyệt bước hiện tại của {order['name']}; Odoo còn bước duyệt tiếp theo."}
         order = refreshed
     if state['status'] != 'approved' or not own_entry:
-        return {'status': 'stale', 'message': 'Odoo chưa xác nhận đủ các bước duyệt; chưa chuyển đơn bán.'}
-    if receipt.status in ('confirming', 'confirm_unknown') and time.time() - receipt.created_at < 30:
-        return {'status': 'confirm_unknown', 'message': 'Odoo đang xử lý xác nhận đơn bán; chưa gửi lại thao tác ghi.'}
-    try:
-        can_write = adapter.call('sale.order', 'check_access_rights', ['write'], raise_exception=False)
-    except OdooError as exc:
-        return {'status': 'confirm_error', 'message':
-                f"Báo giá {order['name']} đã duyệt đủ, nhưng chưa kiểm tra được quyền xác nhận đơn bán: {exc}."}
-    if can_write is not True:
-        return {'status': 'confirm_error', 'message':
-                f"Báo giá {order['name']} đã duyệt đủ, nhưng người duyệt không có quyền xác nhận đơn bán."}
-    with sf() as db:
-        claimed = db.query(QuoteApprovalDelivery).filter_by(
-            token=receipt.token, created_at=receipt.created_at).filter(
-            QuoteApprovalDelivery.status.in_(('approved', 'confirm_error', 'confirm_unknown', 'confirming'))
-        ).update({'status': 'confirming', 'created_at': time.time()})
-        db.commit()
-    if claimed != 1:
-        return {'status': 'confirm_unknown', 'message':
-                f"Báo giá {order['name']} đang được xác nhận trên Odoo; chưa gửi thao tác lần hai."}
-    try:
-        adapter.call('sale.order', 'action_confirm', [[order['id']]],
-                     context={'validate_analytic': True})
-    except OdooError as exc:
-        refreshed = _read_order_for_token(ctx, order['id'], row.company_id)
-        if refreshed['state'] not in ('sale', 'done'):
-            with sf() as db:
-                db.query(QuoteApprovalDelivery).filter_by(token=receipt.token).update(
-                    {'status': 'confirm_unknown' if exc.error_code.value in ('NETWORK_ERROR', 'UNKNOWN_RESULT') else 'confirm_error'})
-                db.commit()
-            return {'status': 'confirm_unknown' if exc.error_code.value in ('NETWORK_ERROR', 'UNKNOWN_RESULT') else 'confirm_error',
-                    'message': f"Báo giá {order['name']} đã duyệt đủ nhưng chưa xác nhận được đơn bán: {exc}. Chỉ cần thử lại bước xác nhận."}
-    refreshed = _read_order_for_token(ctx, order['id'], row.company_id)
-    if refreshed['id'] != order['id'] or refreshed['name'] != order['name'] or refreshed['state'] not in ('sale', 'done'):
-        return {'status': 'confirm_unknown', 'message':
-                f"Báo giá {order['name']} đã duyệt đủ nhưng Odoo chưa xác minh trạng thái đơn bán; không báo hoàn tất."}
-    with sf() as db:
-        db.query(QuoteApprovalDelivery).filter_by(token=receipt.token).update({'status': 'confirmed'})
-        db.commit()
+        return {'status': 'stale', 'message': 'Odoo chưa xác nhận đủ các bước duyệt; chưa hoàn tất phê duyệt nội bộ.'}
+    # B4 (R09): Internal approval stops once Studio approval is verified; NEVER call sale.order.action_confirm.
     return {'status': 'approved', 'message':
-            f"Báo giá {order['name']} đã được phê duyệt và chuyển thành đơn bán hàng."}
+            f"Báo giá {order['name']} đã được phê duyệt nội bộ (chưa tự động xác nhận đơn bán trên Odoo)."}
 
 
 def _feedback_note_body(approver_name: str, feedback: str) -> str:

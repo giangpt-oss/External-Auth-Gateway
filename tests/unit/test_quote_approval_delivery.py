@@ -268,13 +268,12 @@ def test_decision_notifies_exact_creator_and_records_feedback(monkeypatch, feedb
         assert outcome['status'] == ('approved_pending' if odoo_status == 'pending' else 'approved')
         adapter.decide.assert_called_once_with(97, 14, True)
         if odoo_status == 'approved':
-            assert 'chuyển thành đơn bán hàng' in outcome['message']
-            assert any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)
+            assert 'đã được phê duyệt nội bộ' in outcome['message']
+            assert not any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)
             repeated = pdf_review.decide_approval_pdf(request, approver_ctx, 111, approver_scope,
                                                        token=approval_token)
             assert repeated['status'] == 'approved'
-            assert sum(c.args[0:2] == ('sale.order', 'action_confirm')
-                       for c in adapter.call.call_args_list) == 1
+            assert not any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)
             adapter.decide.assert_called_once()
         else:
             assert not any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)
@@ -372,60 +371,52 @@ def test_feedback_post_timeout_reconciles_without_second_note(monkeypatch, note_
     assert send.call_count == (2 if note_persisted else 1)
 
 
-@pytest.mark.parametrize('failure', ['access', 'timeout_after_write', 'timeout_before_write'])
-def test_final_approval_confirmation_reconciles_same_order(monkeypatch, failure):
-    from app.odoo.client import OdooAccessError, OdooNetworkError
+@pytest.mark.parametrize('scenario', ['no_auto_confirm', 'manual_sale_after_approval', 'stale_after_approval'])
+def test_final_approval_stops_at_approved_and_recognizes_manual_sale(monkeypatch, scenario):
     sf, request, body, adapter, send = environment(monkeypatch, linked=[11])
     assert routes.approval_submit(1, body, request)['status'] == 'sent'
     adapter.state['rules'][0]['can_validate'] = True
     with sf() as db:
         token = db.query(QuotationPdfToken).filter_by(role='approver').one().token
     monkeypatch.setattr('app.business.quotation_approval.require_review', lambda *args: None)
+
     def decide(order_id, rule_id, approved):
+        assert approved is True
         adapter.state['status'] = 'approved'
-        adapter.state['entries'] = [{'id': 801, 'rule_id': [14, 'Approval'], 'approved': True}]
+        adapter.state['entries'] = [{
+            'id': 801, 'rule_id': [14, 'Approval'], 'approved': True,
+            'user_id': [11, 'Approver 11'],
+        }]
         return deepcopy(adapter.state)
+
     adapter.decide.side_effect = decide
     result = {'id': 97, 'name': 'S00097', 'state': 'draft',
               'company_id': [3, 'Company'], 'write_date': '2026-11-16 12:00:00'}
     monkeypatch.setattr(pdf_review, '_read_order_for_token', lambda *args: deepcopy(result))
-    calls = []
-    def call(model, method, args, **kwargs):
-        if (model, method) == ('sale.order', 'check_access_rights'):
-            return failure != 'access'
-        if (model, method) == ('sale.order', 'action_confirm'):
-            calls.append(args)
-            if failure == 'timeout_after_write':
-                result['state'] = 'sale'
-                raise OdooNetworkError('timeout')
-            if failure == 'timeout_before_write' and len(calls) == 1:
-                raise OdooNetworkError('timeout')
-            result['state'] = 'sale'
-            return True
-        raise AssertionError((model, method))
-    adapter.call.side_effect = call
+    adapter.call.side_effect = lambda model, method, args, **kwargs: (_ for _ in ()).throw(
+        AssertionError(f'Unexpected Odoo call: {model}.{method}'))
     ctx = SimpleNamespace(user=SimpleNamespace(id=111, tenant='tenant', database='db',
         odoo_uid=11, name='Approver 11'), service=SimpleNamespace(client=Mock()), secret='fixture')
     scope = TelegramScope(telegram_user_id=111, chat_id=111,
         telegram_binding_id='bind-11')
     first = pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)
-    if failure == 'access':
-        assert first['status'] == 'confirm_error' and not calls
+    assert first['status'] == 'approved'
+    assert result['state'] == 'draft'
+    assert 'nội bộ' in first['message']
+    if scenario == 'manual_sale_after_approval':
+        result['state'] = 'sale'
+        result['write_date'] = '2026-11-16 12:01:00'
+        replay = pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)
+        assert replay['status'] == 'approved'
+        assert 'đã được xác nhận thành đơn bán hàng trên Odoo' in replay['message']
+        with sf() as db:
+            assert db.get(pdf_review.QuoteApprovalDelivery, 'qac_' + token).status == 'confirmed'
+    elif scenario == 'stale_after_approval':
         result['write_date'] = '2026-11-16 12:01:00'
         assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'stale'
-        assert not calls
-    elif failure == 'timeout_before_write':
-        assert first['status'] == 'confirm_unknown' and result['state'] == 'draft'
-        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'confirm_unknown'
-        assert len(calls) == 1
-        with sf() as db:
-            db.query(pdf_review.QuoteApprovalDelivery).filter_by(token='qac_' + token).update(
-                {'created_at': time.time() - 31})
-            db.commit()
-        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'approved'
-        assert len(calls) == 2
     else:
-        assert first['status'] == 'approved' and result['state'] == 'sale'
-        assert pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)['status'] == 'approved'
-        assert len(calls) == 1
+        replay = pdf_review.decide_approval_pdf(request, ctx, 111, scope, token=token)
+        assert replay['status'] == 'approved'
+        assert result['state'] == 'draft'
     adapter.decide.assert_called_once()
+    assert not any(c.args[0:2] == ('sale.order', 'action_confirm') for c in adapter.call.call_args_list)

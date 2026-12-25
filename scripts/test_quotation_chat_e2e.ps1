@@ -54,11 +54,16 @@ required_gw = [
     "tests/unit/test_quotation_preview_and_pagination.py",
     "tests/unit/test_quote_execution_recovery.py",
     "tests/unit/test_quotation_pdf_review.py",
+    "tests/unit/test_partner_parent_lookup.py",
+    "tests/unit/test_quote_approval_delivery.py",
+    "tests/unit/test_quote_approval_sync.py",
     "tests/integration/test_quotation_chat_approval_e2e.py",
 ]
 required_agent = [
     "tests/integration/test_quote_43_scenarios.py",
     "tests/integration/test_quote_multiline_telegram.py",
+    "tests/integration/test_quote_v1_beta_acceptance.py",
+    "tests/integration/test_quote_multiline_contact_and_product.py",
     "tests/integration/test_turn_effect_policy.py",
     "tests/unit/test_quote_five_bugs_regression.py",
 ]
@@ -134,10 +139,12 @@ with TemporaryDirectory(prefix="quotation-e2e-runner-") as sandbox:
         rc = rc1 or rc2
     else:
         rc1 = run_suite(
-            "Agent quotation full (43 scenarios + multiline + turn policy + 5 bugs)",
+            "Agent quotation full (43 scenarios + multiline + v1 beta + turn policy + 5 bugs)",
             [str(agent_python), "-I", "-B", "-X", "utf8", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--tb=short",
              "tests/integration/test_quote_43_scenarios.py",
              "tests/integration/test_quote_multiline_telegram.py",
+             "tests/integration/test_quote_v1_beta_acceptance.py",
+             "tests/integration/test_quote_multiline_contact_and_product.py",
              "tests/integration/test_turn_effect_policy.py",
              "tests/unit/test_quote_five_bugs_regression.py",
              *extra_args],
@@ -150,8 +157,11 @@ with TemporaryDirectory(prefix="quotation-e2e-runner-") as sandbox:
              "tests/unit/test_quotation_preview_and_pagination.py",
              "tests/unit/test_quote_execution_recovery.py",
              "tests/unit/test_quotation_pdf_review.py",
+             "tests/unit/test_partner_parent_lookup.py",
              "tests/unit/test_quote_pdf_buttons.py",
              "tests/unit/test_quote_pdf_callback.py",
+             "tests/unit/test_quote_approval_delivery.py",
+             "tests/unit/test_quote_approval_sync.py",
              *extra_args],
             gw_copy, env,
         )

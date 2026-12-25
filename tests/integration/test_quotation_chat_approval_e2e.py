@@ -51,6 +51,7 @@ class FakeQuoteOdooState:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.rpc_log: list[dict[str, Any]] = []
+        self.create_payloads: list[dict[str, Any]] = []
         self.drop_after_create = 0
         self.mutate_on_create: dict[str, Any] = {}
         self.mutation_after_mismatch: dict[str, Any] = {}
@@ -79,14 +80,73 @@ class FakeQuoteOdooState:
             },
         }
         self.secrets = {"sale_secret": 10, "mgr_secret": 11}
+        bg = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Bắc Giang"
+        bn = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Bắc Ninh"
+        hg = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Hậu Giang"
+        ag = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh An Giang"
+        hag = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Hà Giang"
+        tg = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Tiền Giang"
         self.partners: dict[int, dict[str, Any]] = {
             50: {
                 "id": 50, "name": "Công ty ABC", "display_name": "Công ty ABC",
-                "company_id": False, "active": True, "is_company": True,
+                "parent_id": False, "company_id": False, "active": True, "is_company": True,
                 "property_product_pricelist": [1, "Default (VND)"],
                 "property_payment_term_id": [4, "30 ngày"],
                 "property_account_position_id": False,
             },
+            60: {
+                "id": 60, "name": bg, "display_name": bg,
+                "parent_id": False, "company_id": False, "active": True, "is_company": True,
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            61: {
+                "id": 61, "name": "Trường", "display_name": f"{bg}, Trường",
+                "parent_id": [60, bg], "company_id": False, "active": True, "is_company": False,
+                "email": "truong.bg@e2e.invalid", "phone": "0911000001", "function": "Chuyên viên",
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            62: {
+                "id": 62, "name": "Lan", "display_name": f"{bg}, Lan",
+                "parent_id": [60, bg], "company_id": False, "active": True, "is_company": False,
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            70: {
+                "id": 70, "name": bn, "display_name": bn,
+                "parent_id": False, "company_id": False, "active": True, "is_company": True,
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            71: {
+                "id": 71, "name": "Trường", "display_name": f"{bn}, Trường",
+                "parent_id": [70, bn], "company_id": False, "active": True, "is_company": False,
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            80: {
+                "id": 80, "name": hg, "display_name": hg,
+                "parent_id": False, "company_id": False, "active": True, "is_company": True,
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            81: {
+                "id": 81, "name": "Trường", "display_name": f"{hg}, Trường",
+                "parent_id": [80, hg], "company_id": False, "active": True, "is_company": False,
+                "property_product_pricelist": [1, "Default (VND)"],
+                "property_payment_term_id": [4, "30 ngày"],
+                "property_account_position_id": False,
+            },
+            82: {"id": 82, "name": ag, "display_name": ag, "parent_id": False, "company_id": False, "active": True, "is_company": True, "property_product_pricelist": [1, "Default (VND)"], "property_payment_term_id": [4, "30 ngày"], "property_account_position_id": False},
+            83: {"id": 83, "name": hag, "display_name": hag, "parent_id": False, "company_id": False, "active": True, "is_company": True, "property_product_pricelist": [1, "Default (VND)"], "property_payment_term_id": [4, "30 ngày"], "property_account_position_id": False},
+            84: {"id": 84, "name": tg, "display_name": tg, "parent_id": False, "company_id": False, "active": True, "is_company": True, "property_product_pricelist": [1, "Default (VND)"], "property_payment_term_id": [4, "30 ngày"], "property_account_position_id": False},
         }
         self.pricelists: dict[int, dict[str, Any]] = {
             1: {"id": 1, "name": "Default", "display_name": "Default (VND)", "currency_id": [23, "VND"], "company_id": [1, "Công ty E2E"], "active": True},
@@ -95,10 +155,13 @@ class FakeQuoteOdooState:
         self.products: dict[int, dict[str, Any]] = {
             101: {"id": 101, "name": "Ghế nhựa", "display_name": "Ghế nhựa", "default_code": "GHE01", "sale_ok": True, "active": True, "list_price": 200_000.0, "uom_id": [1, "Cái"], "taxes_id": [], "currency_id": [23, "VND"], "company_id": False},
             102: {"id": 102, "name": "Bàn gỗ", "display_name": "Bàn gỗ", "default_code": "BAN01", "sale_ok": True, "active": True, "list_price": 500_000.0, "uom_id": [1, "Cái"], "taxes_id": [], "currency_id": [23, "VND"], "company_id": False},
+            103: {"id": 103, "name": "Dụng cụ tập cơ bàn, ngón tay Model: SY-HR03E", "display_name": "Dụng cụ tập cơ bàn, ngón tay Model: SY-HR03E", "default_code": "SY-HR03E", "sale_ok": True, "active": True, "list_price": 350_000.0, "uom_id": [1, "Cái"], "taxes_id": [], "currency_id": [23, "VND"], "company_id": False},
+            104: {"id": 104, "name": "Thiết bị hỗ trợ khác, ngón tay Model: SY-HR03E", "display_name": "Thiết bị hỗ trợ khác, ngón tay Model: SY-HR03E", "default_code": "SY-HR03E-B", "sale_ok": True, "active": True, "list_price": 999_000.0, "uom_id": [1, "Cái"], "taxes_id": [], "currency_id": [23, "VND"], "company_id": False},
         }
         self.payment_terms: dict[int, dict[str, Any]] = {
             1: {"id": 1, "name": "Thanh toán ngay", "display_name": "Thanh toán ngay", "company_id": False, "active": True},
             4: {"id": 4, "name": "30 ngày", "display_name": "30 ngày", "company_id": False, "active": True},
+            5: {"id": 5, "name": "45 ngày", "display_name": "45 ngày", "company_id": False, "active": True},
         }
         self.uoms = {1: {"id": 1, "name": "Cái", "display_name": "Cái", "category_id": [1, "Unit"]}}
         self.currencies = {23: {"id": 23, "name": "VND", "display_name": "VND", "rounding": 1.0}}
@@ -173,7 +236,7 @@ class FakeQuoteOdooState:
         if model == "product.pricelist":
             return {"id": {"type": "integer"}, "name": {"type": "char"}, "display_name": {"type": "char"}, "currency_id": {"type": "many2one", "relation": "res.currency"}, "company_id": {"type": "many2one", "relation": "res.company"}, "active": {"type": "boolean"}}
         if model == "res.partner":
-            return {"id": {"type": "integer"}, "name": {"type": "char"}, "display_name": {"type": "char"}, "company_id": {"type": "many2one"}, "active": {"type": "boolean"}, "is_company": {"type": "boolean"}, "property_product_pricelist": {"type": "many2one"}, "property_payment_term_id": {"type": "many2one"}, "property_account_position_id": {"type": "many2one"}}
+            return {"id": {"type": "integer"}, "name": {"type": "char"}, "display_name": {"type": "char"}, "parent_id": {"type": "many2one"}, "email": {"type": "char"}, "phone": {"type": "char"}, "function": {"type": "char"}, "company_id": {"type": "many2one"}, "active": {"type": "boolean"}, "is_company": {"type": "boolean"}, "property_product_pricelist": {"type": "many2one"}, "property_payment_term_id": {"type": "many2one"}, "property_account_position_id": {"type": "many2one"}}
         if model == "product.product":
             return {"id": {"type": "integer"}, "name": {"type": "char"}, "display_name": {"type": "char"}, "default_code": {"type": "char"}, "sale_ok": {"type": "boolean"}, "active": {"type": "boolean"}, "list_price": {"type": "float"}, "uom_id": {"type": "many2one"}, "taxes_id": {"type": "many2many"}, "currency_id": {"type": "many2one"}, "company_id": {"type": "many2one"}}
         if model == "uom.uom":
@@ -262,6 +325,7 @@ class FakeQuoteOdooState:
                 }}
             if model == "sale.order" and method == "create":
                 vals = copy.deepcopy(args[0])
+                self.create_payloads.append(copy.deepcopy(vals))
                 oid = self._next_order_id
                 self._next_order_id += 1
                 pl_id = vals.get("pricelist_id") or 1
@@ -389,17 +453,22 @@ class FakeQuoteOdooState:
                         "sale.order": [[[res_id, meth, False], {"rules": rule_ids, "entries": entries}]],
                     }
                 if method == "set_approval":
-                    rule_id, res_id = int(args[0]), int(args[1])
+                    raw_rule = args[0][0] if args and isinstance(args[0], (list, tuple)) else args[0]
+                    rule_id = int(raw_rule)
+                    res_id = int(kwargs["res_id"] if "res_id" in kwargs else args[1])
+                    approved = bool(kwargs["approved"]) if "approved" in kwargs else True
                     eid = self._next_entry_id
                     self._next_entry_id += 1
                     self.studio_entries[eid] = {
                         "id": eid, "rule_id": [rule_id, "Duyệt báo giá cấp 1"], "res_id": res_id,
-                        "user_id": [uid, self.users[uid]["name"]], "approved": True,
+                        "user_id": [uid, self.users[uid]["name"]], "approved": approved,
                         "model": "sale.order", "method": "action_confirm",
                     }
                     return True
                 if method == "delete_approval":
-                    rule_id, res_id = int(args[0]), int(args[1])
+                    raw_rule = args[0][0] if args and isinstance(args[0], (list, tuple)) else args[0]
+                    rule_id = int(raw_rule)
+                    res_id = int(kwargs["res_id"] if "res_id" in kwargs else args[1])
                     eid = self._next_entry_id
                     self._next_entry_id += 1
                     self.studio_entries[eid] = {
@@ -631,13 +700,16 @@ class DualAppQuoteHarness:
         self.tg.wait_for(tg_user_id, after_seq=seq, timeout=timeout)
         return self.tg.substantive_for(tg_user_id, after_seq=seq)
 
-    def send_callback(self, tg_user_id: int, message: dict[str, Any], data: str, *, timeout: float = 25.0) -> list[dict[str, Any]]:
+    def send_callback(self, tg_user_id: int, message: dict[str, Any], data: str, *, wait_reply: bool = True, timeout: float = 25.0) -> list[dict[str, Any]]:
         self._update_id += 1
         seq = self.tg.last_seq()
         cb_id = f"cb_{self._update_id}"
         payload = {"update_id": self._update_id, "callback_query": {"id": cb_id, "from": {"id": tg_user_id, "is_bot": False, "first_name": "E2E"}, "message": {"message_id": message["message_id"], "chat": {"id": tg_user_id, "type": "private"}}, "data": data}}
         r = httpx.post(f"http://127.0.0.1:{self.gw_port}/webhooks/telegram", json=payload, headers={"X-Telegram-Bot-Api-Secret-Token": self.webhook_secret}, timeout=10.0)
         assert r.status_code == 200
+        if not wait_reply:
+            self.tg.wait_for_callback_answer(cb_id, timeout=timeout)
+            return self.tg.substantive_for(tg_user_id, after_seq=seq)
         self.tg.wait_for(tg_user_id, after_seq=seq, timeout=timeout)
         return self.tg.substantive_for(tg_user_id, after_seq=seq)
 
@@ -692,8 +764,48 @@ def _create_quote_via_chat(h: DualAppQuoteHarness) -> tuple[list[dict[str, Any]]
 
 
 def test_e2e_quote_01_matched_create_pdf_and_approval(q_e2e: DualAppQuoteHarness):
-    msgs, order = _create_quote_via_chat(q_e2e)
-    assert order["partner_id"][0] == 50
+    # B5 + B3a/B3b/B3c: Start with Công ty ABC (customer A), switch to Trường under Ban Bắc Giang (customer B),
+    # verify full display_name in preview, exact child partner_id=61 in create payload AND readback.
+    bg_truong = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Bắc Giang, Trường"
+    q_e2e.send_text(2001, "Tạo báo giá cho Công ty ABC\nGhế nhựa số lượng 2\nBảng giá: Default\nHết hạn 31/01/2027\nThanh toán 30 ngày")
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            q_e2e.find_button(q_e2e.tg.substantive_for(2001), "Tạo báo giá này")
+            break
+        except AssertionError:
+            time.sleep(0.3)
+    seq_before_switch = q_e2e.tg.last_seq()
+    q_e2e.send_text(2001, f"Đổi khách hàng thành {bg_truong}")
+    deadline = time.time() + 20
+    confirm_msg = confirm_cb = None
+    switch_msgs: list[dict[str, Any]] = []
+    while time.time() < deadline:
+        switch_msgs = q_e2e.tg.substantive_for(2001, after_seq=seq_before_switch)
+        try:
+            confirm_msg, confirm_cb = q_e2e.find_button(switch_msgs, "Tạo báo giá này")
+            break
+        except AssertionError:
+            time.sleep(0.3)
+    assert confirm_msg is not None and confirm_cb is not None, (
+        f"New confirm button after switching to Trường missing: {switch_msgs}\n"
+        f"AGENT_LOG={Path(q_e2e.tmp_path / 'agent.log').read_text(encoding='utf-8', errors='replace')[-2000:]}\n"
+        f"GW_LOG={Path(q_e2e.tmp_path / 'gateway.log').read_text(encoding='utf-8', errors='replace')[-2000:]}"
+    )
+    preview_text = str(confirm_msg.get("text") or "")
+    assert bg_truong in preview_text, f"Preview missing full contact display_name: {preview_text}"
+    q_e2e.send_callback(2001, confirm_msg, confirm_cb)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if q_e2e.odoo.count_rpc("sale.order", "create") >= 1 and any(m.get("method") == "sendDocument" for m in q_e2e.tg.substantive_for(2001)):
+            break
+        time.sleep(0.3)
+    assert q_e2e.odoo.count_rpc("sale.order", "create") == 1
+    assert q_e2e.odoo.create_payloads[0]["partner_id"] == 61
+    msgs = q_e2e.tg.substantive_for(2001)
+    order = next(iter(q_e2e.odoo.orders.values()))
+    assert order["partner_id"][0] == 61
+    assert order["partner_id"][1] == bg_truong
     assert order["amount_total"] == 400_000.0
     rec = get_order_reconciliation(q_e2e.session_factory, tenant=q_e2e.odoo_url, database="e2e_odoo_db", order_id=order["id"], company_id=1)
     assert rec and rec["status"] == "matched"
@@ -706,6 +818,46 @@ def test_e2e_quote_01_matched_create_pdf_and_approval(q_e2e: DualAppQuoteHarness
             break
         time.sleep(0.3)
     assert len(q_e2e.odoo.studio_requests) == 1, f"appr_reply={appr_reply}\nGW_LOG={Path(q_e2e.tmp_path / 'gateway.log').read_text(encoding='utf-8', errors='replace')[-2000:]}\nAGENT_LOG={Path(q_e2e.tmp_path / 'agent.log').read_text(encoding='utf-8', errors='replace')[-2000:]}"
+
+    # B5: Manager receives PDF and clicks "Phê duyệt" -> internal Studio approval ONLY (no sale.order.action_confirm).
+    deadline = time.time() + 15
+    mgr_msg = grant_cb = None
+    while time.time() < deadline:
+        mgr_msgs = q_e2e.tg.substantive_for(2002)
+        try:
+            mgr_msg, grant_cb = q_e2e.find_button(mgr_msgs, "Phê duyệt")
+            break
+        except AssertionError:
+            time.sleep(0.3)
+    assert mgr_msg is not None and grant_cb is not None, (
+        f"Manager approve button missing: {q_e2e.tg.substantive_for(2002)}\n"
+        f"GW_LOG={Path(q_e2e.tmp_path / 'gateway.log').read_text(encoding='utf-8', errors='replace')[-2000:]}"
+    )
+    grant_reply = q_e2e.send_callback(2002, mgr_msg, grant_cb)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if q_e2e.odoo.studio_entries:
+            break
+        time.sleep(0.3)
+    assert len(q_e2e.odoo.studio_entries) == 1, f"grant_reply={grant_reply}\nGW_LOG={Path(q_e2e.tmp_path / 'gateway.log').read_text(encoding='utf-8', errors='replace')[-2000:]}"
+    entry = next(iter(q_e2e.odoo.studio_entries.values()))
+    assert entry["user_id"][0] == 11
+    assert entry["res_id"] == order["id"]
+    assert entry["rule_id"][0] == 1
+    assert entry["approved"] is True
+    assert q_e2e.odoo.orders[order["id"]]["state"] == "draft"
+    assert q_e2e.odoo.count_rpc("sale.order", "action_confirm") == 0
+    assert q_e2e.odoo.count_rpc("sale.order", "create") == 1
+
+    # Replay clicking the same "Phê duyệt" button MUST be idempotent.
+    q_e2e.send_callback(2002, mgr_msg, grant_cb, wait_reply=False)
+    time.sleep(0.5)
+    assert len(q_e2e.odoo.studio_entries) == 1
+    assert q_e2e.odoo.count_rpc("sale.order", "create") == 1
+    assert q_e2e.odoo.count_rpc("sale.order", "action_confirm") == 0
+    assert q_e2e.odoo.orders[order["id"]]["state"] == "draft"
+    creator_texts = "\n".join(str(m.get("text") or m.get("caption") or "") for m in q_e2e.tg.substantive_for(2001))
+    assert "chuyển thành đơn bán hàng" not in creator_texts.casefold()
 
 
 def test_e2e_quote_02_mismatch_locks_approval_until_accepted(q_e2e: DualAppQuoteHarness):
@@ -730,3 +882,136 @@ def test_e2e_quote_02_mismatch_locks_approval_until_accepted(q_e2e: DualAppQuote
     assert q_e2e.odoo.count_rpc("sale.order", "create") == 1
     assert q_e2e.odoo.count_rpc("studio.approval.request", "create") == 0  # MUST NOT auto-submit approval!
     assert q_e2e.find_button(q_e2e.tg.substantive_for(2001), "Xác nhận gửi duyệt")
+
+
+def test_e2e_quote_03_reject_records_false_no_action_confirm(q_e2e: DualAppQuoteHarness):
+    msgs, order = _create_quote_via_chat(q_e2e)
+    pdf_msg, appr_cb = q_e2e.find_button(msgs, "Xác nhận gửi duyệt")
+    q_e2e.send_callback(2001, pdf_msg, appr_cb)
+    deadline = time.time() + 15
+    mgr_msg = reject_cb = None
+    while time.time() < deadline:
+        mgr_msgs = q_e2e.tg.substantive_for(2002)
+        try:
+            mgr_msg, reject_cb = q_e2e.find_button(mgr_msgs, "Huỷ duyệt")
+            break
+        except AssertionError:
+            time.sleep(0.3)
+    assert mgr_msg is not None and reject_cb is not None, (
+        f"Manager reject button missing: {q_e2e.tg.substantive_for(2002)}\n"
+        f"GW_LOG={Path(q_e2e.tmp_path / 'gateway.log').read_text(encoding='utf-8', errors='replace')[-2000:]}"
+    )
+    q_e2e.send_callback(2002, mgr_msg, reject_cb)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if q_e2e.odoo.studio_entries:
+            break
+        time.sleep(0.3)
+    assert len(q_e2e.odoo.studio_entries) == 1
+    entry = next(iter(q_e2e.odoo.studio_entries.values()))
+    assert entry["user_id"][0] == 11
+    assert entry["res_id"] == order["id"]
+    assert entry["rule_id"][0] == 1
+    assert entry["approved"] is False
+    assert q_e2e.odoo.orders[order["id"]]["state"] == "draft"
+    assert q_e2e.odoo.count_rpc("sale.order", "action_confirm") == 0
+    assert q_e2e.odoo.count_rpc("sale.order", "create") == 1
+
+    # Replay clicking the same reject button MUST be idempotent.
+    q_e2e.send_callback(2002, mgr_msg, reject_cb, wait_reply=False)
+    time.sleep(0.5)
+    assert len(q_e2e.odoo.studio_entries) == 1
+    assert q_e2e.odoo.count_rpc("sale.order", "action_confirm") == 0
+    assert q_e2e.odoo.orders[order["id"]]["state"] == "draft"
+
+
+def test_e2e_quote_04_exact_six_line_message_end_to_end(q_e2e: DualAppQuoteHarness):
+    """Exact 6-line real Telegram quotation message -> Preview -> Create -> PDF -> Approve (no action_confirm)."""
+    bg_truong = "Ban bảo vệ chăm sóc sức khỏe cán bộ tỉnh Bắc Giang, Trường"
+    prod_full = "Dụng cụ tập cơ bàn, ngón tay Model: SY-HR03E"
+    six_line_msg = "\n".join([
+        bg_truong,
+        "Bảng giá KH thương mại",
+        "1/3/2027",
+        "45 ngày",
+        prod_full,
+        "7",
+    ])
+    q_e2e.send_text(2001, "Tạo báo giá")
+    seq_after_start = q_e2e.tg.last_seq()
+    q_e2e.send_text(2001, six_line_msg)
+    deadline = time.time() + 25
+    confirm_msg = confirm_cb = None
+    msgs_after: list[dict[str, Any]] = []
+    while time.time() < deadline:
+        msgs_after = q_e2e.tg.substantive_for(2001, after_seq=seq_after_start)
+        try:
+            confirm_msg, confirm_cb = q_e2e.find_button(msgs_after, "Tạo báo giá này")
+            break
+        except AssertionError:
+            time.sleep(0.3)
+    assert confirm_msg is not None and confirm_cb is not None, (
+        f"Confirm button missing for exact 6-line message: {msgs_after}\n"
+        f"AGENT_LOG={Path(q_e2e.tmp_path / 'agent.log').read_text(encoding='utf-8', errors='replace')[-2500:]}\n"
+        f"GW_LOG={Path(q_e2e.tmp_path / 'gateway.log').read_text(encoding='utf-8', errors='replace')[-2500:]}"
+    )
+    all_text = "\n".join(str(m.get("text") or "") for m in msgs_after)
+    assert bg_truong in all_text
+    assert prod_full in all_text
+    assert "Bắc Ninh" not in all_text and "Hậu Giang" not in all_text and "An Giang" not in all_text and "Hà Giang" not in all_text and "Tiền Giang" not in all_text
+
+    q_e2e.send_callback(2001, confirm_msg, confirm_cb)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if q_e2e.odoo.count_rpc("sale.order", "create") >= 1 and any(m.get("method") == "sendDocument" for m in q_e2e.tg.substantive_for(2001)):
+            break
+        time.sleep(0.3)
+    assert q_e2e.odoo.count_rpc("sale.order", "create") == 1
+    payload = q_e2e.odoo.create_payloads[0]
+    assert payload["partner_id"] == 61
+    assert payload["pricelist_id"] == 3
+    assert payload["payment_term_id"] == 5
+    assert payload["validity_date"] == "2027-03-01"
+    assert len(payload["order_line"]) == 1
+    line_vals = payload["order_line"][0][2]
+    assert line_vals["product_id"] == 103
+    assert float(line_vals["product_uom_qty"]) == 7.0
+
+    order = next(iter(q_e2e.odoo.orders.values()))
+    assert order["partner_id"][0] == 61
+    assert order["partner_id"][1] == bg_truong
+    assert order["pricelist_id"][0] == 3
+    assert order["payment_term_id"][0] == 5
+    assert order["validity_date"] == "2027-03-01"
+    assert order["amount_total"] == 2_450_000.0
+    stored_line = next(iter(q_e2e.odoo.lines.values()))
+    assert stored_line["product_id"][0] == 103
+    assert float(stored_line["product_uom_qty"]) == 7.0
+
+    msgs = q_e2e.tg.substantive_for(2001)
+    pdf_msg, appr_cb = q_e2e.find_button(msgs, "Xác nhận gửi duyệt")
+    q_e2e.send_callback(2001, pdf_msg, appr_cb)
+    deadline = time.time() + 15
+    mgr_msg = grant_cb = None
+    while time.time() < deadline:
+        try:
+            mgr_msg, grant_cb = q_e2e.find_button(q_e2e.tg.substantive_for(2002), "Phê duyệt")
+            break
+        except AssertionError:
+            time.sleep(0.3)
+    assert mgr_msg is not None and grant_cb is not None
+    q_e2e.send_callback(2002, mgr_msg, grant_cb)
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if q_e2e.odoo.studio_entries:
+            break
+        time.sleep(0.3)
+    assert len(q_e2e.odoo.studio_entries) == 1
+    entry = next(iter(q_e2e.odoo.studio_entries.values()))
+    assert entry["user_id"][0] == 11
+    assert entry["res_id"] == order["id"]
+    assert entry["rule_id"][0] == 1
+    assert entry["approved"] is True
+    assert q_e2e.odoo.orders[order["id"]]["state"] == "draft"
+    assert q_e2e.odoo.count_rpc("sale.order", "action_confirm") == 0
+    assert q_e2e.odoo.count_rpc("sale.order", "create") == 1

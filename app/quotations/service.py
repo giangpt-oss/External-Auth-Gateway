@@ -764,7 +764,11 @@ class QuotationService:
             return self._lookup_payment_terms(query, company_id, limit=cap, offset=off)
         model = LOOKUPS[kind]
         schema = self._schema(model)
-        fields = [f for f in ["id", "display_name", "name", "default_code", "list_price", "uom_id", "currency_id", "company_id", "amount", "amount_type", "price_include", "type_tax_use"] if f in schema or f == "id"]
+        fields = [f for f in (
+            ["id", "display_name", "name", "parent_id", "is_company", "email", "phone", "mobile", "function", "company_id"]
+            if kind == "partners"
+            else ["id", "display_name", "name", "default_code", "list_price", "uom_id", "currency_id", "company_id", "amount", "amount_type", "price_include", "type_tax_use"]
+        ) if f in schema or f == "id"]
         domain = []
         if "company_id" in schema:
             domain += ["|", ("company_id", "=", False), ("company_id", "=", company_id)]
@@ -791,6 +795,12 @@ class QuotationService:
                     if len(exact) == 1:
                         return {'kind': kind, 'company_id': company_id, 'items': exact, 'exact_match_unique': True,
                                 'offset': 0, 'limit': cap, 'has_more': False, 'next_offset': None, 'total_candidates': 1}
+        if kind == 'partners' and ',' in query:
+            comma_parts = [p.strip() for p in query.split(',')]
+            if len(comma_parts) == 2 and all(comma_parts):
+                hierarchical = self._partner_display_matches(comma_parts[0], comma_parts[1], domain, company_id, fields, off, cap)
+                if hierarchical is not None:
+                    return hierarchical
         if query.strip():
             term = query.strip()[:150]
             pool_cap = max(100, off + cap + 1) if kind in ('partners', 'products') else max(50, off + cap + 1)
@@ -912,6 +922,100 @@ class QuotationService:
                 "next_offset": (off + len(rows)) if has_more_flag else None,
                 "total_candidates": total_candidates,
                 "unique_query_match": False}
+
+    def _partner_display_matches(self, org_query: str, contact_query: str, domain: list, company_id: int, fields: list[str], off: int, cap: int) -> dict | None:
+        """Resolve '<org>, <contact>' like manual Odoo parent-child partner selection.
+
+        Only auto-selects when BOTH the parent org and child contact match uniquely.
+        Never falls back to the parent org or contacts from other organizations.
+        """
+        org_norm = _norm_text(org_query)
+        contact_norm = _norm_text(contact_query)
+        if not org_norm or not contact_norm:
+            return None
+        org_schema = self._schema("res.partner")
+        if "parent_id" not in org_schema:
+            return None
+        org_fields = [f for f in ("id", "display_name", "name", "parent_id", "is_company", "company_id") if f in org_schema or f == "id"]
+        org_term = org_query.strip()[:150].replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        org_rows = self._rpc(
+            "res.partner", "search_read",
+            [domain + ["|", ("name", "=ilike", org_term), ("display_name", "=ilike", org_term)]],
+            company_id, fields=org_fields, order="id asc", limit=50,
+        ) or []
+        if not org_rows:
+            wc = _selective_wildcard_patterns(org_query, max_patterns=4)
+            if wc:
+                org_rows = self._rpc(
+                    "res.partner", "search_read",
+                    [domain + [("name", "ilike", p) for p in wc]],
+                    company_id, fields=org_fields, order="id asc", limit=100,
+                ) or []
+        if not org_rows:
+            scan_dom = domain + ([("parent_id", "=", False)] if "parent_id" in org_schema else [])
+            org_rows = self._rpc("res.partner", "search_read", [scan_dom], company_id, fields=org_fields, order="id asc", limit=1000) or []
+        exact_orgs = [
+            r for r in org_rows
+            if _norm_text(r.get("name") or "") == org_norm or _norm_text(r.get("display_name") or "") == org_norm
+        ]
+        if len(exact_orgs) > 1:
+            top_orgs = [r for r in exact_orgs if not r.get("parent_id") or r.get("is_company") is True]
+            if top_orgs:
+                exact_orgs = top_orgs
+        if exact_orgs:
+            matched_orgs = exact_orgs
+        else:
+            q_tokens = set(org_norm.split())
+            matched_orgs = [
+                r for r in org_rows
+                if q_tokens and q_tokens.issubset(set(_norm_text(r.get("name") or r.get("display_name") or "").split()))
+                and (not r.get("parent_id") or r.get("is_company") is True or "parent_id" not in org_schema)
+            ]
+        empty_result = {
+            "kind": "partners", "company_id": company_id, "items": [],
+            "exact_match_unique": False, "unique_query_match": False,
+            "offset": off, "limit": cap, "has_more": False, "next_offset": None,
+            "total_candidates": 0,
+        }
+        if len(matched_orgs) != 1 or "parent_id" not in org_schema:
+            return empty_result
+        org = matched_orgs[0]
+        org_id = org["id"]
+        children = self._rpc(
+            "res.partner", "search_read",
+            [domain + [("parent_id", "=", org_id)]],
+            company_id, fields=fields, order="id asc", limit=200,
+        ) or []
+        org_name = org.get("name") or org.get("display_name") or ""
+        contact_cf = re.sub(r"\s+", " ", contact_query.casefold()).strip()
+        has_tone = contact_cf != contact_norm
+        if has_tone:
+            exact_children = [
+                c for c in children
+                if re.sub(r"\s+", " ", str(c.get("name") or "").casefold()).strip() == contact_cf
+                or re.sub(r"\s+", " ", str(c.get("display_name") or "").casefold()).strip()
+                == re.sub(r"\s+", " ", f"{org_name}, {contact_query}".casefold()).strip()
+            ]
+        else:
+            exact_children = [
+                c for c in children
+                if _norm_text(c.get("name") or "") == contact_norm
+                or _norm_text(c.get("display_name") or "") == _norm_text(f"{org_name}, {contact_query}")
+            ]
+        if not exact_children:
+            return empty_result
+        total = len(exact_children)
+        page = exact_children[off:off + cap]
+        has_more_flag = (off + len(page)) < total
+        return {
+            "kind": "partners", "company_id": company_id, "items": page,
+            "exact_match_unique": total == 1 and off == 0,
+            "unique_query_match": total == 1 and off == 0,
+            "offset": off, "limit": cap,
+            "has_more": has_more_flag,
+            "next_offset": (off + len(page)) if has_more_flag else None,
+            "total_candidates": total,
+        }
 
     def preview_form(self, payload: dict) -> dict:
         """Read unsaved Odoo sale.order & sale.order.line values via onchange without writing any record."""
