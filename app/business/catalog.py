@@ -20,7 +20,7 @@ class ActionDefinition:
 
 CONTACT = ('name', 'email', 'phone', 'mobile', 'is_company', 'parent_id', 'type', 'street', 'street2', 'city', 'zip', 'country_id', 'state_id', 'vat', 'user_id', 'lang', 'comment')
 PRODUCT = ('name', 'default_code', 'barcode', 'list_price', 'description_sale', 'description_purchase', 'sale_ok', 'purchase_ok', 'categ_id', 'product_tmpl_id', 'product_template_attribute_value_ids')
-CRM = ('name', 'partner_id', 'contact_name', 'partner_name', 'email_from', 'phone', 'user_id', 'team_id', 'expected_revenue', 'probability', 'date_deadline', 'description', 'type')
+CRM = ('name', 'partner_id', 'contact_name', 'partner_name', 'email_from', 'phone', 'user_id', 'team_id', 'expected_revenue', 'probability', 'date_deadline', 'description', 'type', 'priority', 'tag_ids')
 SALE = ('partner_id', 'partner_invoice_id', 'partner_shipping_id', 'pricelist_id', 'payment_term_id', 'validity_date', 'note', 'client_order_ref', 'user_id', 'team_id', 'fiscal_position_id')
 PURCHASE = ('partner_id', 'partner_ref', 'currency_id', 'payment_term_id', 'date_order', 'date_planned', 'notes', 'user_id', 'picking_type_id', 'fiscal_position_id')
 PICKING = ('partner_id', 'picking_type_id', 'location_id', 'location_dest_id', 'scheduled_date', 'origin', 'user_id', 'note', 'move_type')
@@ -79,11 +79,12 @@ for op, fields, method in (
     ('won', (), 'action_set_won_rainbowman'), ('lost', ('lost_reason_id',), None),
     ('reopen', (), 'action_restore'),
 ):
-    add('crm', 'crm.lead', op, {'assign': 'Phân công CRM', 'stage': 'Chuyển giai đoạn CRM', 'won': 'Đánh dấu thắng', 'lost': 'Đánh dấu thua', 'reopen': 'Mở lại CRM'}[op], 'lost' if op == 'lost' else 'method' if method else 'update', fields, method)
+    add('crm', 'crm.lead', op, {'assign': 'Phân công CRM', 'stage': 'Chuyển giai đoạn CRM', 'won': 'Đánh dấu Đạt', 'lost': 'Đánh dấu Mất', 'reopen': 'Mở lại CRM'}[op], 'lost' if op == 'lost' else 'method' if method else 'update', fields, method)
 add('crm', 'crm.lead', 'convert', 'Chuyển lead thành cơ hội', 'convert')
 for module, model in (('sales', 'sale.order'), ('purchases', 'purchase.order')):
     add(module, model, 'send', 'Gửi báo giá/RFQ qua email', 'email', states=('draft', 'sent'))
 add('sales', 'sale.order', 'export', 'Xuất tài liệu báo giá Odoo', 'export')
+add('sales', 'sale.order', 'rental_create', 'Tạo báo giá cho thuê', 'rental_create')
 for op, title in (('message', 'Gửi tin trên báo giá'), ('note', 'Ghi chú nội bộ trên báo giá'),
                   ('activity', 'Lên lịch hoạt động trên báo giá'), ('meeting', 'Lên lịch cuộc họp trên báo giá')):
     add('sales', 'sale.order', op, title, 'quotation_chatter')
@@ -105,7 +106,7 @@ LOOKUPS = {
     'crm': 'crm.lead', 'stock': 'stock.picking', 'quants': 'stock.quant', 'activities': 'mail.activity',
     'warehouses': 'stock.warehouse', 'locations': 'stock.location', 'picking_types': 'stock.picking.type',
     'lots': 'stock.lot', 'users': 'res.users', 'stages': 'crm.stage', 'teams': 'crm.team',
-    'lost_reasons': 'crm.lost.reason', 'taxes': 'account.tax', 'uoms': 'uom.uom', 'currencies': 'res.currency',
+    'lost_reasons': 'crm.lost.reason', 'tags': 'crm.tag', 'taxes': 'account.tax', 'uoms': 'uom.uom', 'currencies': 'res.currency',
     'pricelists': 'product.pricelist', 'payment_terms': 'account.payment.term', 'activity_types': 'mail.activity.type',
     'countries': 'res.country', 'states': 'res.country.state', 'categories': 'product.category',
     'models': 'ir.model', 'attachments': 'ir.attachment', 'move_lines': 'stock.move.line', 'moves': 'stock.move',

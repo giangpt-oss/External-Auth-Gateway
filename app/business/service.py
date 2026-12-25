@@ -56,6 +56,8 @@ def enabled(settings, definition):
         return True
     if definition.name in FLOW_ACTIONS and getattr(settings, 'ENABLE_QUOTATION_APPROVAL_FLOW', False):
         return True
+    if definition.kind == 'rental_create':
+        return bool(getattr(settings, 'ENABLE_BUSINESS_ACTIONS', False) and getattr(settings, 'ENABLE_BUSINESS_RENTAL', False))
     if not getattr(settings, 'ENABLE_BUSINESS_ACTIONS', False):
         return False
     if not getattr(settings, f'ENABLE_BUSINESS_{definition.module.upper()}', False):
@@ -198,12 +200,16 @@ class BusinessService:
         if 'company_id' in meta:
             domain += ['|', ('company_id', '=', False), ('company_id', '=', self.company_id)]
         if kind == 'models':
+            if 'model' in meta and 'model' not in fields:
+                fields.append('model')
             domain += [('model', 'in', sorted(TARGET_MODELS))]
         if kind == 'attachments':
             domain += [('res_model', 'in', sorted(TARGET_MODELS))]
         if query:
             if kind == 'contacts' and '@' in query and 'email' in meta:
                 domain += ['|', ('display_name', 'ilike', query), ('email', '=ilike', query)]
+            elif kind == 'models' and 'model' in meta:
+                domain += ['|', ('model', 'ilike', query), ('display_name', 'ilike', query)]
             else:
                 domain += [('display_name', 'ilike', query)]
         items = self.ctx.call(model, 'search_read', [domain], {'fields': fields, 'limit': 21, 'context': {'active_test': False}})
@@ -250,7 +256,7 @@ class BusinessService:
 
     @staticmethod
     def operation(definition):
-        return 'create' if definition.kind in ('create', 'stock_create', 'copy', 'note') else 'unlink' if definition.kind == 'delete' else 'read' if definition.kind == 'export' else 'write'
+        return 'create' if definition.kind in ('create', 'stock_create', 'rental_create', 'copy', 'note') else 'unlink' if definition.kind == 'delete' else 'read' if definition.kind == 'export' else 'write'
 
     def values(self, model, incoming, allowed, creating=False):
         if not isinstance(incoming, dict):
@@ -623,9 +629,9 @@ class BusinessService:
         for container in ('values', 'options'):
             if container in payload and not isinstance(payload[container], dict):
                 raise BusinessError(f'{container} phải là object.')
-        if definition.kind not in ('create', 'update', 'stock_create', 'stock_update', 'method', 'lost') and payload.get('values'):
+        if definition.kind not in ('create', 'update', 'stock_create', 'stock_update', 'rental_create', 'method', 'lost') and payload.get('values'):
             raise BusinessError('Thao tác này không nhận thay đổi trường kèm theo.')
-        if definition.kind not in ('create', 'update', 'stock_create', 'stock_update', 'validate', 'return') and payload.get('lines'):
+        if definition.kind not in ('create', 'update', 'stock_create', 'stock_update', 'rental_create', 'validate', 'return') and payload.get('lines'):
             raise BusinessError('Thao tác này không nhận dòng hàng kèm theo.')
         self.company_id = self.ctx.selected_companies([positive_id(payload['company_id'])] if payload.get('company_id') else None)[0]
         payload['company_id'] = self.company_id
@@ -642,7 +648,7 @@ class BusinessService:
             raise OdooAccessError('Không có nhóm quyền nghiệp vụ yêu cầu.')
         row = None
         missing = []
-        if definition.kind not in ('create', 'stock_create') or definition.module == 'notes':
+        if definition.kind not in ('create', 'stock_create', 'rental_create') or definition.module == 'notes':
             if not payload.get('target_id'):
                 missing.append('target_id')
             else:
@@ -799,8 +805,19 @@ class BusinessService:
             else:
                 activity_target(self, payload, row)
         allowed_options = {'convert', 'email', 'validate', 'return', 'inventory', 'activity_done', 'note', 'backorder', 'quotation_approval', 'quotation_chatter'}
-        if definition.kind not in allowed_options and action != 'business.sales.confirm' and payload.get('options'):
+        crm_opts_allowed = model == 'crm.lead' and action in ('business.crm.create', 'business.crm.update')
+        if crm_opts_allowed and payload.get('options'):
+            extra_opt_keys = set(payload['options']) - {'classification', 'deal_type'}
+            if extra_opt_keys:
+                raise BusinessError('options CRM chỉ hỗ trợ classification và deal_type.')
+        elif definition.kind not in allowed_options and action != 'business.sales.confirm' and payload.get('options'):
             raise BusinessError('Thao tác này không nhận options.')
+        crm_warnings = []
+        if model == 'crm.lead' and action in ('business.crm.create', 'business.crm.update', 'business.crm.stage', 'business.crm.won', 'business.crm.archive'):
+            from app.business.crm_actions import validate_crm_prepare
+            values, crm_warnings = validate_crm_prepare(self, definition, payload, row, values)
+            if crm_warnings:
+                preview['warnings'] = list(preview.get('warnings') or []) + crm_warnings
         requirements = []
         meta = self.schema(model)
         for path in dict.fromkeys(missing):
@@ -1030,8 +1047,17 @@ class BusinessService:
 
     def readback(self, model, record_id, extra_fields=None):
         meta = self.schema(model)
-        fields = [f for f in ('name', 'state', 'active', 'partner_id', 'user_id', 'stage_id', 'type', 'email', 'phone', 'probability', 'lost_reason_id', 'amount_untaxed', 'amount_tax', 'amount_total', 'currency_id', 'order_line', 'move_ids', 'date_done', 'quantity', 'inventory_quantity') if f in meta]
+        fields = [f for f in ('name', 'state', 'active', 'partner_id', 'commercial_partner_id', 'contact_name', 'partner_name', 'user_id', 'team_id', 'stage_id', 'type', 'email', 'email_from', 'phone', 'priority', 'probability', 'won_status', 'expected_revenue', 'date_deadline', 'tag_ids', 'description', 'lost_reason_id', 'amount_untaxed', 'amount_tax', 'amount_total', 'currency_id', 'order_line', 'move_ids', 'date_done', 'quantity', 'inventory_quantity', 'opportunity_id', 'is_rental_order', 'rental_start_date', 'rental_return_date', 'duration_days') if f in meta]
         fields += [field for field in extra_fields or [] if field in meta and field not in fields]
         record = self.record(model, record_id, fields, track=False)
-        record['url'] = f'{self.ctx.service.client.url}/web#id={record_id}&model={model}&view_type=form'
+        record['url'] = f"{self.ctx.service.client.url}/{'odoo/crm/' + str(record_id) if model == 'crm.lead' else f'web#id={record_id}&model={model}&view_type=form'}"
+        if model == 'crm.lead':
+            from app.business.crm_actions import crm_readback_bundle
+            try:
+                bundle = crm_readback_bundle(self, record_id, settings=getattr(self, 'settings', None))
+                record['detail_card'] = bundle['record']
+                record['detail_available_actions'] = bundle['available_actions']
+                record['detail_restricted_fields'] = bundle['restricted_fields']
+            except Exception as exc:
+                record['detail_card_error'] = str(exc)
         return record

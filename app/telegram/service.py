@@ -160,14 +160,8 @@ class TelegramService:
         base_cmd = cmd_part.split("@")[0] if cmd_part.startswith("/") else ""
 
         is_gw_cmd = False
-        if base_cmd in {"/start", "/help", "/verify"} or (base_cmd == "/status" and len(cmd_tokens) == 1):
+        if base_cmd in {"/start", "/help", "/verify", "/crm"} or (base_cmd == "/status" and len(cmd_tokens) == 1):
             is_gw_cmd = True
-        elif base_cmd == "/crm":
-            sub_cmd = cmd_tokens[1].lower() if len(cmd_tokens) > 1 else ""
-            if sub_cmd in {"search", "create", "update"}:
-                is_gw_cmd = False
-            else:
-                is_gw_cmd = True
 
         if is_gw_cmd:
             initial_status = "gateway_command"
@@ -199,7 +193,7 @@ class TelegramService:
                     delivery_status="none",
                     attempts=0,
                 )
-                if _event and _event["command"] in ("confirm", "cancel", "option", "quote_skip", "quote_zero_ok", "quote_zero_retry"):
+                if _event and _event["command"] in ("confirm", "edit", "cancel", "option", "quote_skip", "quote_zero_ok", "quote_zero_retry", "crm_quote", "crm_rental", "crm_won", "crm_lost"):
                     from app.models import TelegramResult
                     changed = db.query(TelegramResult).filter_by(chat_id=chat_id,
                         message_id=_event["message_id"], binding_id=_event["binding_id"],
@@ -239,9 +233,7 @@ class TelegramService:
                 elif base_cmd == "/status":
                     self._handle_status(chat_id, telegram_user_id)
                 elif base_cmd == "/crm":
-                    parts = text.split(maxsplit=1)
-                    search_query = parts[1].strip() if len(parts) > 1 else None
-                    self._handle_crm(chat_id, telegram_user_id, search_query)
+                    self._handle_legacy_crm_command(chat_id)
                 self._set_update_status(update_id, "processed")
             except Exception as e:
                 _logger.error(
@@ -322,11 +314,12 @@ class TelegramService:
             return {"status": "ignored", "reason": "Invalid callback"}
         callback_id = callback.get("id")
         data = callback.get("data")
-        choice = re.fullmatch(rf"(confirm|cancel):({CONFIRMATION_ID})", data) if isinstance(data, str) else None
+        choice = re.fullmatch(rf"(confirm|edit|cancel):({CONFIRMATION_ID})", data) if isinstance(data, str) else None
         legacy_quote_btn = re.fullmatch(r"(?:qe|qs|qa|qg|qr):[0-9a-f]{24}", data) if isinstance(data, str) else None
         opt_choice = data[4:].strip() if isinstance(data, str) and data.startswith("opt:") and len(data) > 4 else None
         quote_skip = re.fullmatch(r'qskip:([0-9a-f]{24})', data) if isinstance(data, str) else None
         quote_zero = re.fullmatch(r'(qzok|qzno):([0-9a-f]{24})', data) if isinstance(data, str) else None
+        crm_btn = re.fullmatch(r'(crmq|crmr|crmw|crml):([0-9a-f]{24})', data) if isinstance(data, str) else None
         quote_btn = re.fullmatch(r"(qedit|qappr|qgrant|qfeed|qreject|qacc|qrechk):([0-9a-f]{24})", data) if isinstance(data, str) else None
         purchase_btn = re.fullmatch(r"(pedit|pappr|pgrant|pfeed|prej):([0-9a-f]{24})", data) if isinstance(data, str) else None
         message = callback.get("message") or {}
@@ -357,7 +350,7 @@ class TelegramService:
         if not is_private_human or type(message_id) is not int or not callback_id:
             acknowledge()
             return result
-        if choice or opt_choice or quote_skip or quote_zero or purchase_btn:
+        if choice or opt_choice or quote_skip or quote_zero or crm_btn or purchase_btn:
             from app.telegram.results import resolve
             source = resolve(self.session_factory, chat_id, message_id, data)
             if not source and (choice or opt_choice or quote_skip):
@@ -394,6 +387,15 @@ class TelegramService:
             result = enqueue("quote_skip", source)
         elif quote_zero:
             result = enqueue("quote_zero_ok" if quote_zero.group(1) == "qzok" else "quote_zero_retry", source)
+        elif crm_btn:
+            crm_cmd_map = {
+                "crmq": "crm_quote",
+                "crmr": "crm_rental",
+                "crmw": "crm_won",
+                "crml": "crm_lost",
+            }
+            should_clear_keyboard = False
+            result = enqueue(crm_cmd_map[crm_btn.group(1)], source)
         elif quote_btn and is_private_human:
             from app.quotations.pdf_review import QuotationPdfToken
             from app.telegram.results import resolve
@@ -531,14 +533,7 @@ class TelegramService:
         elif base_cmd == "/status":
             self._handle_status(chat_id, telegram_user_id)
         elif base_cmd == "/crm":
-            parts = text.split()
-            sub_cmd = parts[1].lower() if len(parts) > 1 else ""
-            if sub_cmd in {"search", "create", "update"}:
-                self._handle_ai_turn(update, chat_id, telegram_user_id, username, text)
-            else:
-                parts_legacy = text.split(maxsplit=1)
-                search_query = parts_legacy[1].strip() if len(parts_legacy) > 1 else None
-                self._handle_crm(chat_id, telegram_user_id, search_query)
+            self._handle_legacy_crm_command(chat_id)
         else:
             self._handle_ai_turn(update, chat_id, telegram_user_id, username, text)
 
@@ -707,131 +702,11 @@ class TelegramService:
             )
         self.telegram_client.send_message(chat_id, status_text)
 
-    def _handle_crm(self, chat_id: int, telegram_user_id: int, search_query: str | None) -> None:
-        # 1. Resolve user and check connection
-        with self.session_factory() as db:
-            conn = (
-                db.query(TelegramConnection)
-                .filter_by(telegram_user_id=telegram_user_id, status="connected")
-                .first()
-            )
-            if not conn:
-                self.telegram_client.send_message(
-                    chat_id,
-                    "⚠️ Bạn chưa liên kết tài khoản Odoo. Vui lòng đăng nhập Cổng Portal để liên kết trước khi tra cứu CRM.",
-                )
-                return
-
-            user = db.query(User).filter_by(id=conn.user_id).first()
-            if not user or not user.active:
-                self.telegram_client.send_message(
-                    chat_id, "⚠️ Tài khoản người dùng đã bị vô hiệu hóa."
-                )
-                return
-
-            user_id = user.id
-            odoo_uid = user.odoo_uid
-
-            cred = db.query(OdooCredential).filter_by(user_id=user_id).first()
-            if not cred or not cred.encrypted_secret:
-                self.telegram_client.send_message(
-                    chat_id,
-                    "⚠️ Chưa có thông tin xác thực Odoo của bạn. Vui lòng đăng nhập lại vào Portal.",
-                )
-                return
-
-            secret = decrypt_secret(cred.encrypted_secret, self.encryption_key)
-
-        # 2. Rate limiting check (max 10 queries per minute per user)
-        now = datetime.now(UTC)
-        window_start = now - timedelta(minutes=1)
-        history = self._crm_rate_limits.get(user_id, [])
-        valid_history = [t for t in history if t > window_start]
-        self._crm_rate_limits[user_id] = valid_history
-
-        if len(valid_history) >= 10:
-            self.telegram_client.send_message(
-                chat_id,
-                "⚠️ <b>Bạn thao tác quá nhanh!</b> Giới hạn tra cứu là 10 lần/phút. Vui lòng chờ giây lát.",
-            )
-            return
-
-        self._crm_rate_limits[user_id].append(now)
-
-        # 3. Query Odoo via OdooClient using employee's credentials
-        if not self.odoo_client:
-            self.telegram_client.send_message(chat_id, "⚠️ Dịch vụ Odoo chưa sẵn sàng.")
-            return
-
-        domain: list[Any] = [
-            ("user_id", "=", odoo_uid),
-            ("active", "=", True),
-        ]
-        if search_query:
-            clean_search = search_query.strip()[:100]
-            domain.append(("name", "ilike", clean_search))
-
-        fields = ["id", "name", "stage_id"]
-        order = "write_date desc, id desc"
-        limit = 5
-
-        try:
-            records = self.odoo_client.execute(
-                odoo_uid,
-                secret,
-                "crm.lead",
-                "search_read",
-                [domain],
-                {"fields": fields, "order": order, "limit": limit},
-            )
-        except OdooAccessError:
-            self.telegram_client.send_message(
-                chat_id,
-                "⚠️ <b>Không có quyền truy cập CRM:</b> Tài khoản Odoo của bạn không được cấp quyền đọc cơ hội bán hàng.",
-            )
-            return
-        except OdooError as e:
-            _logger.error(f"Error querying CRM for user {user_id}: {e}")
-            self.telegram_client.send_message(
-                chat_id,
-                "⚠️ Có lỗi xảy ra khi kết nối đến máy chủ Odoo. Vui lòng thử lại sau.",
-            )
-            return
-
-        # 4. Format response
-        if not records:
-            if search_query:
-                self.telegram_client.send_message(
-                    chat_id,
-                    f"🔍 Không tìm thấy cơ hội bán hàng nào với từ khóa: <b>{html.escape(search_query)}</b>.",
-                )
-            else:
-                self.telegram_client.send_message(
-                    chat_id,
-                    "📭 Hiện tại bạn chưa có cơ hội bán hàng (Lead) nào được giao phụ trách.",
-                )
-            return
-
-        base_url = self.odoo_base_url or "https://odoo.com"
-        lines = [f"📊 <b>Cơ hội bán hàng của bạn</b> ({len(records)} kết quả mới nhất):\n"]
-
-        for idx, lead in enumerate(records, start=1):
-            lead_id = lead.get("id")
-            lead_name = html.escape(lead.get("name") or "Chưa đặt tên")
-            stage_val = lead.get("stage_id")
-            stage_name = (
-                html.escape(stage_val[1])
-                if isinstance(stage_val, list | tuple) and len(stage_val) > 1
-                else "N/A"
-            )
-
-            lead_url = f"{base_url}/odoo/crm/{lead_id}"
-            lines.append(f'{idx}. <a href="{lead_url}"><b>{lead_name}</b></a>')
-            lines.append(f"   • Giai đoạn: <code>{stage_name}</code>")
-
-        lines.append("\nBạn muốn xem cơ hội nào? Có thể cho biết tên khách hàng hoặc nội dung cần tìm.")
-        response_text = "\n".join(lines)
-        self.telegram_client.send_message(chat_id, response_text)
+    def _handle_legacy_crm_command(self, chat_id: int) -> None:
+        self.telegram_client.send_message(
+            chat_id,
+            "Lệnh cũ /crm đã ngừng hỗ trợ. Bạn có thể nhắn tự nhiên, ví dụ: “Cho tôi xem các cơ hội đang theo đuổi”.",
+        )
 
     def disconnect(self, user_id: int) -> None:
         with self.session_factory() as db:

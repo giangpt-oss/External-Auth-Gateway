@@ -356,6 +356,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(quotations_router)
     from app.business.routes import router as business_router
     app.include_router(business_router)
+    from app.business.crm_routes import router as crm_router
+    app.include_router(crm_router)
     app.include_router(workspace_router)
     app.include_router(workspace_download_router)
 

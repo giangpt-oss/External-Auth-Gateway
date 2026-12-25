@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     ENABLE_BUSINESS_CONTACTS: bool = False
     ENABLE_BUSINESS_PRODUCTS: bool = False
     ENABLE_BUSINESS_CRM: bool = False
+    ENABLE_BUSINESS_RENTAL: bool = False
+    ENABLE_BUSINESS_CRM_MESSAGE: bool = False
     ENABLE_BUSINESS_SALES: bool = False
     ENABLE_BUSINESS_PURCHASES: bool = False
     ENABLE_BUSINESS_STOCK: bool = False

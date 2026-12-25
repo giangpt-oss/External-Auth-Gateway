@@ -13,7 +13,8 @@ def remember(sf, chat_id, binding, request_id, sent, chunk):
     buttons = {}
     if isinstance(chunk, dict):
         if cid := chunk.get("confirmation_id"):
-            buttons = {f"{verb}:{cid}": cid for verb in ("confirm", "cancel")}
+            verbs = ("confirm", "edit", "cancel") if len(chunk.get("confirmation_labels") or []) == 3 else ("confirm", "cancel")
+            buttons = {f"{verb}:{cid}": cid for verb in verbs}
         for label in chunk.get("option_buttons", []):
             buttons[_encode_option_callback(label)] = label
         for row in chunk.get("inline_keyboard", []):

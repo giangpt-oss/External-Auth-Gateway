@@ -185,7 +185,9 @@ def execute_business_action(user_id, req, request):
                 db.commit()
 
         try:
-            result = BusinessService(ctx).execute(req.action, prepared['payload'], prepared['snapshot'], req.operation_id, checkpoint)
+            biz_service = BusinessService(ctx)
+            biz_service.settings = request.app.state.settings
+            result = biz_service.execute(req.action, prepared['payload'], prepared['snapshot'], req.operation_id, checkpoint)
             continuation = result.pop('continuation', None)
             if continuation:
                 token = 'bc_' + secrets.token_urlsafe(24)
@@ -282,7 +284,7 @@ def revalidate_result(ctx, operation, prepared):
         model = LOOKUPS[prepared['payload']['target_kind']]
     service = BusinessService(ctx)
     service.company_id = ctx.selected_companies([prepared['payload']['company_id']])[0]
-    fields = set(record) - {'url', 'lines'}
+    fields = set(record) - {'url', 'lines', 'detail_card', 'detail_card_error', 'detail_available_actions', 'detail_restricted_fields'}
     if not fields.issubset(set(service.schema(model)) | {'id'}):
         raise HTTPException(403, 'Quyền đọc trường kết quả đã thay đổi.')
     service.record(model, record['id'], list(fields), track=False)

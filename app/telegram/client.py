@@ -61,10 +61,22 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
         raise ValueError("Invalid confirmation button descriptor")
     labels = payload.get('confirmation_labels') or {}
     if not isinstance(labels, dict) or any(
-        str(index) not in buttons or pair != ['Tạo báo giá này', 'Huỷ tạo báo giá']
+        str(index) not in buttons or pair not in (
+            ['Tạo báo giá này', 'Huỷ tạo báo giá'],
+            ['Thêm', 'Chỉnh sửa'],
+            ['Thêm', 'Chỉnh sửa', 'Hủy'],
+            ['Thêm', 'Chỉnh sửa', '🗑️ Hủy'],
+            ['Tạo báo giá', 'Chỉnh sửa', 'Hủy'],
+            ['Tạo báo giá cho thuê', 'Chỉnh sửa', 'Hủy'],
+            ['Thêm', 'Hủy'],
+            ['Đạt', 'Hủy'],
+            ['Mất', 'Hủy'],
+            ['Xác nhận', 'Hủy'],
+            ['Tạo báo giá cho thuê', 'Hủy'],
+        )
         for index, pair in labels.items()
     ):
-        raise ValueError('Invalid quotation confirmation labels')
+        raise ValueError('Invalid confirmation labels')
     inline = payload.get('inline_buttons') or {}
     def _valid_inline_button(btn: Any) -> bool:
         if not isinstance(btn, dict):
@@ -79,16 +91,25 @@ def normalize_agent_response(payload: Any) -> dict[str, Any]:
             return True
         if txt == 'Nhập lại giá' and re.fullmatch(r'qzno:[0-9a-f]{24}', cb):
             return True
+        if txt == 'Báo giá mới' and re.fullmatch(r'crmq:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Cho thuê mới' and re.fullmatch(r'crmr:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Đạt' and re.fullmatch(r'crmw:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Mất' and re.fullmatch(r'crml:[0-9a-f]{24}', cb):
+            return True
+        if txt == 'Mở trên Odoo' and isinstance(btn.get('url'), str) and btn['url'].startswith(('https://', 'http://')):
+            return True
         return False
 
     if not isinstance(inline, dict) or any(
         str(index) not in message_indices
-        or not isinstance(rows, list) or len(rows) != 1
-        or not isinstance(rows[0], list) or len(rows[0]) not in (1, 2)
-        or not all(_valid_inline_button(btn) for btn in rows[0])
+        or not isinstance(rows, list) or not (1 <= len(rows) <= 3)
+        or any(not isinstance(r, list) or not (1 <= len(r) <= 2) or not all(_valid_inline_button(btn) for btn in r) for r in rows)
         for index, rows in inline.items()
     ):
-        raise ValueError('Invalid quotation optional button')
+        raise ValueError('Invalid inline button descriptor')
     raw_option_buttons = payload.get("option_buttons", {})
     option_buttons: dict[str, list[str]] = {}
     if isinstance(raw_option_buttons, dict):
@@ -175,10 +196,21 @@ class TelegramClient:
             payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
         elif confirmation_id:
             labels = confirmation_labels or ['Xác nhận', 'Từ chối']
-            payload["reply_markup"] = {"inline_keyboard": [[
-                {"text": labels[0], "callback_data": f"confirm:{confirmation_id}"},
-                {"text": labels[1], "callback_data": f"cancel:{confirmation_id}"},
-            ]]}
+            if len(labels) == 3:
+                payload["reply_markup"] = {"inline_keyboard": [
+                    [
+                        {"text": labels[0], "callback_data": f"confirm:{confirmation_id}"},
+                        {"text": labels[1], "callback_data": f"edit:{confirmation_id}"},
+                    ],
+                    [
+                        {"text": labels[2], "callback_data": f"cancel:{confirmation_id}"},
+                    ],
+                ]}
+            else:
+                payload["reply_markup"] = {"inline_keyboard": [[
+                    {"text": labels[0], "callback_data": f"confirm:{confirmation_id}"},
+                    {"text": labels[1], "callback_data": f"cancel:{confirmation_id}"},
+                ]]}
         elif reply_markup is not None:
             payload["reply_markup"] = reply_markup
         elif option_buttons:
@@ -373,10 +405,21 @@ class TelegramClient:
         }
         if confirmation_id:
             labels = confirmation_labels or ['Xác nhận', 'Từ chối']
-            payload['reply_markup'] = {'inline_keyboard': [[
-                {'text': labels[0], 'callback_data': f'confirm:{confirmation_id}'},
-                {'text': labels[1], 'callback_data': f'cancel:{confirmation_id}'},
-            ]]}
+            if len(labels) == 3:
+                payload['reply_markup'] = {'inline_keyboard': [
+                    [
+                        {'text': labels[0], 'callback_data': f'confirm:{confirmation_id}'},
+                        {'text': labels[1], 'callback_data': f'edit:{confirmation_id}'},
+                    ],
+                    [
+                        {'text': labels[2], 'callback_data': f'cancel:{confirmation_id}'},
+                    ],
+                ]}
+            else:
+                payload['reply_markup'] = {'inline_keyboard': [[
+                    {'text': labels[0], 'callback_data': f'confirm:{confirmation_id}'},
+                    {'text': labels[1], 'callback_data': f'cancel:{confirmation_id}'},
+                ]]}
         elif inline_keyboard:
             payload['reply_markup'] = {'inline_keyboard': inline_keyboard}
         elif option_buttons:

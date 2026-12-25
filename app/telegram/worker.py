@@ -74,11 +74,8 @@ class TelegramAIWorker:
                         tokens = txt.split()
                         base_cmd = tokens[0].lower().split("@")[0]
                         is_gw = False
-                        if base_cmd in {"/start", "/help"} or (base_cmd == "/status" and len(tokens) == 1):
+                        if base_cmd in {"/start", "/help", "/crm"} or (base_cmd == "/status" and len(tokens) == 1):
                             is_gw = True
-                        elif base_cmd == "/crm":
-                            sub_cmd = tokens[1].lower() if len(tokens) > 1 else ""
-                            is_gw = sub_cmd not in {"search", "create", "update"}
 
                         if is_gw:
                             _logger.warning(

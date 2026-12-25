@@ -150,20 +150,57 @@ def prepare(service, definition, payload, row):
             if lead.get('type') != 'lead' or lead.get('probability') == 100:
                 raise BusinessError('Chỉ chuyển lead chưa đóng thành cơ hội.')
         return {'missing': missing, 'preview': {'conversion': opts, 'notice': 'Chỉ chuyển đổi; không tự gộp hay xóa lead trùng.'}}
+    if kind == 'rental_create':
+        from app.quotations.rental import RentalUnavailableError, build_rental_order_values_and_preview
+        vals = payload.get('values') or {}
+        lines = payload.get('lines') or []
+        missing = []
+        for k in ('opportunity_id', 'partner_id', 'pricelist_id', 'rental_start_date', 'rental_return_date'):
+            if not vals.get(k):
+                missing.append(f'values.{k}')
+        if not lines:
+            missing.append('lines')
+        if missing:
+            return {'missing': missing}
+        try:
+            bundle = build_rental_order_values_and_preview(
+                service,
+                opportunity_id=int(vals['opportunity_id']),
+                partner_id=int(vals['partner_id']),
+                pricelist_id=int(vals['pricelist_id']),
+                rental_start=str(vals['rental_start_date']),
+                rental_return=str(vals['rental_return_date']),
+                lines=lines,
+            )
+        except RentalUnavailableError as exc:
+            raise BusinessError(str(exc)) from exc
+        return {'values': bundle['create_values'], 'preview': bundle['preview']}
     if kind == 'lost':
         incoming = payload.get('values', {})
-        if set(incoming) - {'lost_reason_id'}:
-            raise BusinessError('Đánh dấu thua chỉ nhận values.lost_reason_id.')
+        if set(incoming) - {'lost_reason_id', 'lost_feedback'}:
+            raise BusinessError('Đánh dấu Mất chỉ nhận values.lost_reason_id và values.lost_feedback.')
         reason_id = incoming.get('lost_reason_id')
         if not reason_id:
             return {'missing': ['values.lost_reason_id']}
         reason = service.record('crm.lost.reason', reason_id)
         service.access('crm.lead.lost', 'create')
-        if not {'lead_ids', 'lost_reason_id'}.issubset(service.schema('crm.lead.lost')):
-            raise Unsupported('Wizard lý do thua chưa hỗ trợ phiên bản này.')
+        lost_schema = service.schema('crm.lead.lost')
+        if not {'lead_ids', 'lost_reason_id'}.issubset(lost_schema):
+            raise Unsupported('Wizard lý do Mất chưa hỗ trợ phiên bản này.')
+        feedback = incoming.get('lost_feedback')
+        if feedback is not None:
+            if not isinstance(feedback, str) or len(feedback) > 4000:
+                raise BusinessError('Ghi chú lý do Mất không hợp lệ.')
+            if feedback and 'lost_feedback' not in lost_schema:
+                raise Unsupported('Phiên bản Odoo này chưa hỗ trợ ghi chú lý do Mất trong wizard.')
         if row:
             service.button(definition, row, action_model='crm.lead.lost')
-        return {'preview': {'lost_reason': reason.get('display_name')}}
+            from app.business.crm_actions import validate_crm_prepare
+            validate_crm_prepare(service, definition, payload, row, {})
+        prev = {'lost_reason': reason.get('display_name')}
+        if feedback:
+            prev['lost_feedback'] = feedback
+        return {'preview': prev}
     if kind == 'email':
         if row:
             service.button(replace(definition, method='action_quotation_send' if definition.module == 'sales' else 'action_rfq_send'), row)
@@ -339,8 +376,15 @@ def execute(service, definition, payload, row, operation_id, checkpoint, *, prep
         else:
             ctx.call(model, 'write', [[result_id], values])
         checkpoint('stock_saved', {'model': model, 'id': result_id})
+    elif kind == 'rental_create':
+        create_vals = prepared_values if prepared_values is not None else prepare(service, definition, payload, row)['values']
+        result_id = ctx.call('sale.order', 'create', [create_vals], {'context': {'default_is_rental_order': True}})
+        checkpoint('rental_created', {'model': 'sale.order', 'id': result_id, 'opportunity_id': create_vals.get('opportunity_id')})
     elif kind == 'lost':
-        wizard = ctx.call('crm.lead.lost', 'create', [{'lead_ids': [(6, 0, [result_id])], 'lost_reason_id': payload['values']['lost_reason_id']}])
+        wiz_vals = {'lead_ids': [(6, 0, [result_id])], 'lost_reason_id': payload['values']['lost_reason_id']}
+        if payload['values'].get('lost_feedback') and 'lost_feedback' in service.schema('crm.lead.lost'):
+            wiz_vals['lost_feedback'] = payload['values']['lost_feedback']
+        wizard = ctx.call('crm.lead.lost', 'create', [wiz_vals])
         checkpoint('lost_wizard_created', {'model': 'crm.lead.lost', 'id': wizard, 'lead_id': result_id})
         ctx.call('crm.lead.lost', 'action_lost_reason_apply', [[wizard]])
         checkpoint('lead_marked_lost', {'model': model, 'id': result_id})
